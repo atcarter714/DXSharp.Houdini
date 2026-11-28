@@ -107,3 +107,10 @@ function Test-DXHoudiniVersion([version]$Actual,[string]$Requested) {
         ($v.Build -lt 0 -or $v.Build -eq $Actual.Build) -and
         ($v.Revision -lt 0 -or $v.Revision -eq $Actual.Revision)
 }
+
+function Get-DXHoudiniNativeDirectory([string]$Root) {
+    $version = Get-DXHoudiniVersion $Root
+    $bytes = [Text.Encoding]::UTF8.GetBytes($Root.ToUpperInvariant())
+    $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).Substring(0,12)
+    Join-Path (Split-Path -Parent $PSScriptRoot) "artifacts/native/$version-$hash"
+}

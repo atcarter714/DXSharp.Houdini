@@ -5,8 +5,8 @@ target_link_libraries(DXSharp_Passthrough PRIVATE Houdini)
 # Stage the operator inside the build tree, not the user's Houdini profile.
 houdini_configure_target(DXSharp_Passthrough INSTDIR "${CMAKE_BINARY_DIR}/stage/dso")
 
-# Opt-in: no installation or registration of an unqualified renderer.
-option(DXSHARP_HYDRA_PROBE "Compile Houdini/OpenUSD Hydra ABI probe" OFF)
+# Opt-in: stage the renderer against the selected Houdini SDK.
+option(DXSHARP_HYDRA_PROBE "Build the Houdini Hydra ABI probe and experimental delegate" OFF)
 if(DXSHARP_HYDRA_PROBE)
   add_executable(hydra_abi_probe hydra/abi_probe.cpp)
   target_compile_features(hydra_abi_probe PRIVATE cxx_std_17)
@@ -43,4 +43,16 @@ if(DXSHARP_HYDRA_PROBE)
   endif()
   message(STATUS "Hydra CPython import library: ${DXSHARP_HOUDINI_PYTHON_LIBRARY}")
   target_link_libraries(hydra_abi_probe PRIVATE Houdini "${DXSHARP_HOUDINI_PYTHON_LIBRARY}")
+
+  set(_renderer_root "${CMAKE_BINARY_DIR}/hydra-build")
+  set(_plugin_dir "${_renderer_root}/dso/usd_plugins/DXSharp")
+  add_library(DXSharpHydra SHARED hydra/renderer.cpp)
+  target_compile_features(DXSharpHydra PRIVATE cxx_std_17)
+  target_link_libraries(DXSharpHydra PRIVATE Houdini "${DXSHARP_HOUDINI_PYTHON_LIBRARY}")
+  foreach(_library hd hf tf gf vt sdf arch python)
+    target_link_libraries(DXSharpHydra PRIVATE "${_hfs}/custom/houdini/dsolib/libpxr_${_library}.lib")
+  endforeach()
+  set_target_properties(DXSharpHydra PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${_plugin_dir}/$<0:>")
+  configure_file(hydra/plugInfo.json "${_plugin_dir}/plugInfo.json" COPYONLY)
+  configure_file(hydra/UsdRenderers.json "${_renderer_root}/UsdRenderers.json" COPYONLY)
 endif()

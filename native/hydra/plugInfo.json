@@ -1,0 +1,19 @@
+{
+  "Plugins": [
+    {
+      "Type": "library",
+      "Name": "DXSharpHydra",
+      "Root": ".",
+      "LibraryPath": "DXSharpHydra.dll",
+      "Info": {
+        "Types": {
+          "DXSharpRendererPlugin": {
+            "bases": ["HdRendererPlugin"],
+            "displayName": "DXSharp (Preview)",
+            "priority": -10
+          }
+        }
+      }
+    }
+  ]
+}

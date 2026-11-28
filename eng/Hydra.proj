@@ -1,0 +1,6 @@
+<Project DefaultTargets="QualifyHydra">
+  <Target Name="QualifyHydra">
+    <Exec Command="pwsh -NoProfile -File &quot;$(MSBuildThisFileDirectory)setup-hydra.ps1&quot;"
+          EnvironmentVariables="DXSHARP_HOUDINI_VERSION=$(HoudiniVersion);DXSHARP_HOUDINI_PREFERENCES=$(HoudiniPreferences)" />
+  </Target>
+</Project>

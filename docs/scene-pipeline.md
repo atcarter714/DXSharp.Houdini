@@ -47,16 +47,29 @@ The USD adapter uses Houdini's own pxr module and the composed stage; direct ass
 
 Enter a Copernicus node path and output index, click **Export COP RGBA32F** and save an .rgba32f file. It contains native HOM buffer order, little-endian four-channel float32 pixels, no mipmaps, plus JSON containing width, height, row pitch, SHA-256 and pixel-scale metadata. Export is capped at 16M pixels. In the same Project panel **Load base-color texture** can load the raw file and sidecar (up to 2048 per dimension) or a conventional WIC-supported image. Set sRGB only for perceptually encoded color data; use Flip V to qualify orientation. Color space is unspecified for COP; do not treat height/normal/roughness data as sRGB. The preview can use the same raw pixels without an image encoding step, but only base-color rendering is implemented. The raw layer API does not claim zero-copy GPU interoperability.
 
-## Hydra feasibility (opt-in)
+## DXSharp Hydra preview (opt-in)
 
-Do NOT install/register a renderer yet. Houdini ships a specific OpenUSD build; its HDK docs explicitly warn that plugins built against another USD binary distribution are incompatible.
+The delegate builds against the selected Houdini HDK and OpenUSD libraries and uses a package enabled for that Houdini build. Setup can run while Houdini is open. Restart Houdini after setup to load the updated delegate.
+
+Run the local qualification from the repo root in a terminal or through MSBuild:
+
+```powershell
+pwsh -NoProfile -File eng/setup-hydra.ps1 -HoudiniVersion 22.0.514
+dotnet msbuild eng/Hydra.proj -p:HoudiniVersion=22.0.514 -v:normal
+```
+
+Both commands build the delegate and ABI report, publish the NativeAOT DLL, and test WARP and hardware readback in hython. Setup verifies the USD Render ROP menu and every pixel of a 61 × 47 husk render through a temporary Houdini profile before writing the package to your Houdini preferences. Omit the version for auto-discovery or pass `-HoudiniRoot` to the PowerShell script for a custom installation. Use `-PreferenceDirectory` or the MSBuild property `HoudiniPreferences` to install to a custom profile.
+
+Restart Houdini and select **DXSharp (Preview)** in the Solaris viewport renderer menu or in the USD Render ROP's **Render Delegate** dropdown. The first implementation displays an opaque green D3D12 color AOV using WARP, with a far-plane depth AOV. It accepts the half-float beauty buffer requested by Karma Render Settings and returns the resolved clear color for multisampled requests. Keep the render resolution at or below 2048 × 2048. Scene geometry, materials, and lighting are future work. To unregister the delegate, remove the `DXSharp.Hydra.<version>.json` package at the path printed by setup and restart Houdini.
+
+To run the checks individually:
 
 ```powershell
 # Find local installations (no Houdini process or license checkout):
 pwsh -File eng/find-houdini.ps1
 # Local Houdini's Python USD version and actual registered renderers:
 pwsh -File eng/probe-hydra.ps1
-# Native SDK header probe (also builds existing native HDK targets):
+# Native SDK header probe (also builds the staged delegate and other HDK targets):
 pwsh -File eng/build.ps1 -HydraProbe
 # NativeAOT C ABI clear/readback in ordinary x64 Python, independent of Houdini:
 pwsh -File eng/probe-hydra.ps1 -Aov -Standalone
@@ -68,7 +81,7 @@ pwsh -File eng/probe-hydra.ps1 -Aov -Hardware
 
 The C++ probe reports PXR_VERSION, HD_API_VERSION, class sizes and presence of sceneIndex.h. The sizes are diagnostics, not proof of binary ABI compatibility. The NativeAOT project uses the Windows system D3D12 runtime (no Agility selection in the Houdini process), creates a 61x47 offscreen RGBA8 render target, clears it green, reads back the padded footprint, and copies tightly packed RGBA into a caller-owned buffer. The Python host verifies every pixel. This tests native .NET hosting and AOV transport, not a Hydra render delegate or an interactive Houdini GUI. NativeAOT publication requires the Visual Studio Desktop development with C++ workload (default components, including a Windows SDK) and .NET AOT runtime packs. The script discovers MSVC using vswhere and imports the x64 developer environment; it stops on a failed publish or missing Python PASS marker. The script also includes Visual Studio Preview instances in discovery and accepts an already initialized x64 developer shell. If no MSVC component is installed, modify Visual Studio or install Build Tools; the script does not install software automatically. The standalone option requires ordinary x64 Python (optionally specify -Python with its executable path) and tests the D3D12 DLL independently of Houdini. It does not establish Houdini-hosted interoperability. Close any open Houdini sessions if licenses are occupied, and check the License Administrator for a valid server and applicable Indie/Engine entitlement before retrying hython. husk enumeration is separate from a successful license check or rendering test; the discovery command reports a license diagnostic as a failure even if husk exits zero.
 
-Next: select traditional HdRenderDelegate vs Hydra scene-index interface using the actual header report. Build an exact-version C++ plugin that registers an isolated DXSharp renderer id, accepts settings and mesh dirty updates, implements render pass and HdRenderBuffer color/depth AOVs, and invokes shared renderer via versioned C ABI. Qualify husk before Solaris interactive rendering; add pause/stop ownership and COP access only after basic rendering is reliable. No .NET objects or OpenUSD C++ objects cross the C ABI. Start with CPU readback before investigating shared D3D12 surfaces and Hydra/Hgi interoperability.
+The C++ plugin uses `HdRenderDelegate` and `HdRenderBuffer` and calls the NativeAOT DLL through the versioned C ABI. The first build uses CPU readback for color transport. Mesh dirty updates, scene rendering, and shared D3D12 surfaces remain future work.
 
 References: [DXSharp WinUI hosting](https://github.com/atcarter714/DXSharp/blob/main/doc/WinUI-Hosting.md), [Houdini USD plugin ABI](https://www.sidefx.com/docs/hdk/_h_d_k__u_s_d.html), [Houdini Hydra integration](https://www.sidefx.com/docs/hdk/_h_d_k__u_s_d_hydra.html), [HOM image layer](https://www.sidefx.com/docs/houdini/hom/hou/ImageLayer.html), [USD material binding](https://openusd.org/release/api/class_usd_shade_material_binding_a_p_i.html).
 
@@ -79,6 +92,6 @@ References: [DXSharp WinUI hosting](https://github.com/atcarter714/DXSharp/blob/
 - UV seam test: compile, load offline, display UV checker and inspect exact texture orientation.
 - Solaris simple Preview Surface and MaterialX test: translated constant/texture values, resolved paths and diagnostics match authored graph.
 - COP checkerboard: export RGBA32F and sample on UV mesh, verify orientation and channel values.
-- Hydra: collect ABI report; verify WARP then hardware AOV pixels in isolated hython, then proceed to native delegate.
+- Hydra: collect the ABI report, verify WARP and hardware AOV pixels in isolated hython, and confirm DXSharp appears in husk and the USD Render ROP.
 
-This is not a Windows-tested release. Do not claim material equivalence, Hydra registration, GPU wireframe or whole-stage rendering from these source changes.
+Material equivalence, GPU wireframe, and whole-stage rendering remain outside this qualification.

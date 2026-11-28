@@ -24,8 +24,7 @@ try {
     if ($Native -or $HydraProbe) {
         $HoudiniRoot=Resolve-DXHoudiniRoot -Root $HoudiniRoot -Version $HoudiniVersion -RequireHDK
         $version=Get-DXHoudiniVersion $HoudiniRoot
-        $rootHash=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($HoudiniRoot.ToUpperInvariant()))).Substring(0,12)
-        $nativeDir="artifacts/native/$version-$rootHash"
+        $nativeDir=Get-DXHoudiniNativeDirectory $HoudiniRoot
         Write-Host "Houdini: $version ($HoudiniRoot)"
         Write-Host "Native build directory: $nativeDir"
         $env:HFS = $HoudiniRoot

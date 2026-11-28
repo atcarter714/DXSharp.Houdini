@@ -4,6 +4,7 @@ param(
     [string]$HoudiniVersion,
     [switch]$Aov,
     [switch]$Hardware,
+    [switch]$BothAdapters,
     [switch]$Standalone,
     [string]$Python
 )
@@ -11,9 +12,10 @@ $ErrorActionPreference='Stop'
 # Check every native process explicitly, including on hosts where the automatic
 # native-error preference is disabled or has different behavior.
 $PSNativeCommandUseErrorActionPreference=$false
-if (($Standalone -or $Hardware) -and -not $Aov) {
-    throw '-Standalone and -Hardware require -Aov.'
+if (($Standalone -or $Hardware -or $BothAdapters) -and -not $Aov) {
+    throw '-Standalone, -Hardware, and -BothAdapters require -Aov.'
 }
+if ($Hardware -and $BothAdapters) { throw 'Specify either -Hardware or -BothAdapters.' }
 if ($Python -and -not $Standalone) { throw '-Python is only used with -Standalone.' }
 $repo=Split-Path -Parent $PSScriptRoot
 . (Join-Path $PSScriptRoot 'HoudiniDiscovery.ps1')
@@ -71,12 +73,12 @@ try {
         $dll=Join-Path $publish 'DXSharp.HydraProbe.dll'
         # Remove only the expected prior binary so a failed publish cannot load stale code.
         if (Test-Path $dll) { Remove-Item -LiteralPath $dll -Force }
-        dotnet publish samples/HydraProbe -c Release -o $publish
+        # Use the MSVC environment already initialized above.
+        dotnet publish samples/HydraProbe -c Release -o $publish -p:IlcUseEnvironmentalTools=true
         if ($LASTEXITCODE -ne 0 -or -not (Test-Path $dll)) {
             throw 'NativeAOT publish failed. No Houdini or renderer probe will be launched.'
         }
         $argsList+=@('--dll',$dll)
-        if ($Hardware) { $argsList+='--hardware' }
     }
     if ($Standalone) {
         $argsList+='--standalone'
@@ -91,21 +93,29 @@ try {
                 $exe=(Get-Command python.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
             }
         }
-        Invoke-ProbePython $exe $argsList 'PASS: DXSharp NativeAOT D3D12'
     } else {
         $HoudiniRoot=Resolve-DXHoudiniRoot -Root $HoudiniRoot -Version $HoudiniVersion -RequirePython
         Write-Host "Houdini: $(Get-DXHoudiniVersion $HoudiniRoot) ($HoudiniRoot)"
         $env:HFS=$HoudiniRoot
         $env:PATH=(Join-Path $HoudiniRoot 'bin')+';'+$env:PATH
-        $marker=if ($Aov) { 'PASS: DXSharp NativeAOT D3D12' } else { 'PASS: Houdini USD discovery' }
-        Invoke-ProbePython (Join-Path $HoudiniRoot 'bin/hython.exe') $argsList $marker
-        if (-not $Aov) {
-            Write-Host '--- husk renderer enumeration (separate from Python qualification) ---'
-            $lines=@(& (Join-Path $HoudiniRoot 'bin/husk.exe') --list-renderers 2>&1 | ForEach-Object { Write-Host $_; "$_" })
-            $code=$LASTEXITCODE
-            if ($code -ne 0 -or ($lines -match 'No licenses could be found')) {
-                throw "husk reported a failure or license diagnostic (exit $code); renderer listing does not establish render capability."
-            }
+        $exe=Join-Path $HoudiniRoot 'bin/hython.exe'
+    }
+    if ($Aov) {
+        if (-not $Hardware) {
+            Write-Host '--- WARP AOV readback ---'
+            Invoke-ProbePython $exe $argsList 'PASS: DXSharp NativeAOT D3D12'
+        }
+        if ($Hardware -or $BothAdapters) {
+            Write-Host '--- Hardware AOV readback ---'
+            Invoke-ProbePython $exe ($argsList + '--hardware') 'PASS: DXSharp NativeAOT D3D12'
+        }
+    } else {
+        Invoke-ProbePython $exe $argsList 'PASS: Houdini USD discovery'
+        Write-Host '--- husk renderer enumeration (separate from Python qualification) ---'
+        $lines=@(& (Join-Path $HoudiniRoot 'bin/husk.exe') --list-renderers 2>&1 | ForEach-Object { Write-Host $_; "$_" })
+        $code=$LASTEXITCODE
+        if ($code -ne 0 -or ($lines -match 'No licenses could be found')) {
+            throw "husk reported a failure or license diagnostic (exit $code); renderer listing does not establish render capability."
         }
     }
 }
