@@ -25,7 +25,7 @@
 
 PXR_NAMESPACE_OPEN_SCOPE
 namespace {
-using Vertex = std::array<float, 6>;
+using Vertex = std::array<float, 7>;
 using Vertices = std::vector<Vertex>;
 
 bool IsColorAov(const TfToken& name) {
@@ -59,15 +59,19 @@ public:
                                                  LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
         if (library) {
             const auto abi = reinterpret_cast<int (*)()>(GetProcAddress(library, "dxsharp_probe_abi"));
-            if (abi && abi() == 1) {
+            if (abi && abi() == 2) {
                 readback = reinterpret_cast<Readback>(GetProcAddress(library, "dxsharp_probe_rgba"));
                 draw = reinterpret_cast<Draw>(GetProcAddress(library, "dxsharp_render_triangles"));
+                drawDepth = reinterpret_cast<Draw>(GetProcAddress(library, "dxsharp_render_depth"));
+                drawViewport = reinterpret_cast<Draw>(GetProcAddress(library, "dxsharp_render_viewport"));
             }
         }
     }
 
     Readback readback = nullptr;
     Draw draw = nullptr;
+    Draw drawDepth = nullptr;
+    Draw drawViewport = nullptr;
 };
 
 const AovLibrary& GetAovLibrary() {
@@ -91,9 +95,13 @@ public:
             _points = points.IsHolding<VtVec3fArray>() ? points.UncheckedGet<VtVec3fArray>() : VtVec3fArray();
         }
         if (bits & HdChangeTracker::DirtyTopology) {
-            const auto topology = GetMeshTopology(scene);
-            VtIntArray primitiveParameters;
-            HdMeshUtil(&topology, GetId()).ComputeTriangleIndices(&_triangles, &primitiveParameters);
+            _topology = GetMeshTopology(scene);
+            HdMeshUtil(&_topology, GetId()).ComputeTriangleIndices(&_triangles, &_faces);
+        }
+        if (bits & (HdChangeTracker::DirtyTopology | HdChangeTracker::DirtyPrimvar | HdChangeTracker::DirtyNormals)) {
+            static const TfToken color("displayColor");
+            _colors = ReadStream(scene, color);
+            _normals = ReadStream(scene, HdTokens->normals);
         }
         if (bits & HdChangeTracker::DirtyTransform) {
             _transform = scene->GetTransform(GetId());
@@ -107,7 +115,9 @@ public:
         }
         const auto modelView = _transform * view;
         const GfVec3d light = GfVec3d(-0.35, 0.55, 1.0).GetNormalized();
-        for (const auto& triangle : _triangles) {
+        const auto normalTransform = modelView.GetInverse().GetTranspose();
+        for (size_t face = 0; face < _triangles.size(); ++face) {
+            const auto& triangle = _triangles[face];
             if (std::any_of(triangle.data(), triangle.data() + 3, [&](int index) {
                     return index < 0 || static_cast<size_t>(index) >= _points.size();
                 })) {
@@ -121,24 +131,72 @@ public:
             if (GfDot(normal, -(a + b + c)) < 0) {
                 normal = -normal;
             }
-            const auto shade = static_cast<float>(0.24 + 0.76 * std::max(0.0, GfDot(normal, light)));
+            int corner = 0;
             for (const auto& point : {a, b, c}) {
+                const int index = triangle[corner];
+                const size_t coarseFace = HdMeshUtil::DecodeFaceIndexFromCoarseFaceParam(_faces[face]);
+                auto n = normalTransform.TransformDir(GfVec3d(_normals.Sample(index, coarseFace, face * 3 + corner, GfVec3f(0))));
+                if (n.GetLengthSq() < 1e-12) n = normal;
+                else n.Normalize();
+                const auto shade = static_cast<float>(0.24 + 0.76 * std::max(0.0, GfDot(n, light)));
+                const auto color = _colors.Sample(index, coarseFace, face * 3 + corner, GfVec3f(.48f, .72f, 1.f)) * shade;
+                ++corner;
                 const auto clip = GfVec4d(point[0], point[1], point[2], 1.0) * projection;
                 // Hydra uses the OpenGL clip depth range. D3D12 uses zero to W.
                 out.push_back({static_cast<float>(clip[0]), static_cast<float>(clip[1]),
                                static_cast<float>((clip[2] + clip[3]) * 0.5),
-                               static_cast<float>(clip[3]), shade, 0.0f});
+                               static_cast<float>(clip[3]), color[0], color[1], color[2]});
             }
         }
     }
 
 private:
+    struct Stream {
+        HdInterpolation interpolation = HdInterpolationConstant;
+        VtVec3fArray values;
+        GfVec3f Sample(size_t point, size_t face, size_t corner, GfVec3f fallback) const {
+            size_t index = 0;
+            switch (interpolation) {
+            case HdInterpolationUniform: index = face; break;
+            case HdInterpolationVertex:
+            case HdInterpolationVarying: index = point; break;
+            case HdInterpolationFaceVarying: index = corner; break;
+            default: break;
+            }
+            return index < values.size() ? values[index] : fallback;
+        }
+    };
+    Stream ReadStream(HdSceneDelegate* scene, const TfToken& name) const {
+        for (auto rate : {HdInterpolationFaceVarying, HdInterpolationVertex, HdInterpolationVarying,
+                          HdInterpolationUniform, HdInterpolationConstant}) {
+            auto descriptors = scene->GetPrimvarDescriptors(GetId(), rate);
+            if (std::none_of(descriptors.begin(), descriptors.end(), [&](const auto& d) { return d.name == name; }))
+                continue;
+            auto value = scene->Get(GetId(), name);
+            if (!value.IsHolding<VtVec3fArray>()) continue;
+            if (rate == HdInterpolationFaceVarying) {
+                const auto& values = value.UncheckedGet<VtVec3fArray>();
+                VtValue expanded;
+                const auto result = HdMeshUtil(&_topology, GetId()).ComputeTriangulatedFaceVaryingPrimvar(
+                    values.cdata(), static_cast<int>(values.size()), HdTypeFloatVec3, &expanded);
+                if (result == HdMeshComputationResult::Success &&
+                    expanded.IsHolding<VtVec3fArray>()) value = std::move(expanded);
+                else if (result != HdMeshComputationResult::Unchanged ||
+                    values.size() != _triangles.size() * 3) continue;
+            }
+            return {rate, value.UncheckedGet<VtVec3fArray>()};
+        }
+        return {};
+    }
     HdDirtyBits _PropagateDirtyBits(HdDirtyBits bits) const override { return bits; }
     void _InitRepr(const TfToken&, HdDirtyBits*) override {}
 
     GfMatrix4d _transform{1.0};
     VtVec3fArray _points;
     VtVec3iArray _triangles;
+    VtIntArray _faces;
+    HdMeshTopology _topology;
+    Stream _colors, _normals;
 };
 
 class RenderBuffer final : public HdRenderBuffer {
@@ -203,10 +261,12 @@ public:
         return _maps != 0;
     }
 
-    bool Render(const TfToken& name, const std::shared_ptr<const Vertices>& vertices) {
+    bool Render(const TfToken& name, const std::shared_ptr<const Vertices>& vertices, bool viewport) {
         std::scoped_lock lock(_mutex);
         const bool color = IsColorAov(name) && _format != HdFormatFloat32;
-        if (_converged && (!color || _renderedVertices == vertices)) {
+        const bool depth = _format == HdFormatFloat32 &&
+            (HdAovHasDepthSemantic(name) || HdAovHasDepthStencilSemantic(name));
+        if (_converged && ((!color && !depth) || (_renderedVertices == vertices && (!color || _viewport == viewport)))) {
             return true;
         }
         if (_maps) {
@@ -222,7 +282,10 @@ public:
             const auto pixels = static_cast<size_t>(GetWidth()) * GetHeight();
             std::vector<uint8_t> rgba(_bytes.empty() ? pixels * 4 : 0);
             auto* output = _bytes.empty() ? rgba.data() : _bytes.data();
-            const int result = vertices->empty()
+            const int result = viewport
+                ? library.drawViewport(GetWidth(), GetHeight(), output, pixels * 4, 1, vertices->data(),
+                                       static_cast<int>(vertices->size()))
+                : vertices->empty()
                 ? library.readback(GetWidth(), GetHeight(), output, pixels * 4, 1)
                 : library.draw(GetWidth(), GetHeight(), output, pixels * 4, 1, vertices->data(),
                                static_cast<int>(vertices->size()));
@@ -243,8 +306,18 @@ public:
                 }
             }
             _renderedVertices = vertices;
-        } else if (name == HdAovTokens->depth || name == HdAovTokens->depthStencil) {
+            _viewport = viewport;
+        } else if (depth) {
             std::fill(_floats.begin(), _floats.end(), 1.0f);
+            if (!vertices->empty()) {
+                auto* output = reinterpret_cast<uint8_t*>(_floats.data());
+                const int result = GetAovLibrary().drawDepth(GetWidth(), GetHeight(), output,
+                    _floats.size() * sizeof(float), 1, vertices->data(), static_cast<int>(vertices->size()));
+                if (result != 0) {
+                    TF_RUNTIME_ERROR("DXSharp depth readback failed (0x%08x)", static_cast<unsigned int>(result));
+                }
+            }
+            _renderedVertices = vertices;
         }
         _converged = true;
         return true;
@@ -270,6 +343,7 @@ private:
     std::vector<GfHalf> _halves;
     std::vector<float> _floats;
     std::shared_ptr<const Vertices> _renderedVertices;
+    bool _viewport = false;
     mutable std::mutex _mutex;
     unsigned int _maps = 0;
     std::atomic<bool> _converged{false};
@@ -304,6 +378,9 @@ private:
             _vertices = std::make_shared<const Vertices>(std::move(vertices));
         }
         bool converged = true;
+        static const TfToken viewportSetting("houdini:viewport");
+        const auto value = GetRenderIndex()->GetRenderDelegate()->GetRenderSetting(viewportSetting);
+        const bool viewport = value.IsHolding<bool>() && value.UncheckedGet<bool>();
         for (const auto& binding : state->GetAovBindings()) {
             auto* buffer = binding.renderBuffer;
             if (!buffer && !binding.renderBufferId.IsEmpty()) {
@@ -311,7 +388,7 @@ private:
                     GetRenderIndex()->GetBprim(HdPrimTypeTokens->renderBuffer, binding.renderBufferId));
             }
             if (auto* target = dynamic_cast<RenderBuffer*>(buffer)) {
-                converged = target->Render(binding.aovName, _vertices) && converged;
+                converged = target->Render(binding.aovName, _vertices, viewport) && converged;
             }
         }
         _converged = converged;
@@ -385,7 +462,8 @@ public:
         return supported;
     }
     bool IsSupported(bool) const override {
-        return GetAovLibrary().readback && GetAovLibrary().draw;
+        const auto& library = GetAovLibrary();
+        return library.readback && library.draw && library.drawDepth && library.drawViewport;
     }
     HdRenderDelegate* CreateRenderDelegate() override { return CreateRenderDelegate({}); }
     HdRenderDelegate* CreateRenderDelegate(const HdRenderSettingsMap& settings) override {

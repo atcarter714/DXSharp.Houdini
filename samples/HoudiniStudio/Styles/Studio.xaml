@@ -45,6 +45,18 @@
         <Setter Property="BorderThickness" Value="1" />
         <Setter Property="Padding" Value="10,5" />
     </Style>
+    <Style x:Key="StudioNodeCardStyle" TargetType="Button" BasedOn="{StaticResource StudioActionStyle}">
+        <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+        <Setter Property="BorderBrush" Value="{StaticResource StudioEdgeBrush}" />
+        <Setter Property="BorderThickness" Value="1" />
+        <Setter Property="Padding" Value="11,6" />
+    </Style>
+    <Style x:Key="StudioIconButtonStyle" TargetType="ToggleButton">
+        <Setter Property="Width" Value="36" />
+        <Setter Property="Height" Value="34" />
+        <Setter Property="Padding" Value="0" />
+        <Setter Property="CornerRadius" Value="6" />
+    </Style>
     <Style x:Key="StudioSplitterStyle" TargetType="Thumb">
         <Setter Property="Background" Value="{StaticResource StudioEdgeBrush}" />
         <Setter Property="Width" Value="8" />

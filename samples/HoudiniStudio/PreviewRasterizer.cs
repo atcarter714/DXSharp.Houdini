@@ -17,8 +17,8 @@ internal sealed class PreviewRasterizer {
     private const int EdgeColor = unchecked((int)0xff69b6d5);
 
     public WriteableBitmap Render(int width, int height, Vector3[] points, (int A,int B)[] edges,
-        int[] triangles, Vector3[] colors, Matrix4x4 rotation, double zoom, double panX, double panY,
-        int mode, SyncedView? view=null, bool showGrid=false) {
+        int[] triangles, Vector3[] colors, Vector3[] normals, Vector2[] uv, Matrix4x4 rotation,
+        double zoom, double panX, double panY, int mode, int debugMode, SyncedView? view=null, bool showGrid=false) {
         width = Math.Clamp(width, 1, 1280);
         height = Math.Clamp(height, 1, 900);
         if (_bitmap is null || width != _width || height != _height) {
@@ -50,19 +50,32 @@ internal sealed class PreviewRasterizer {
             if (_projected.Length != points.Length) _projected = new Vector3[points.Length];
             for (int i=0;i<points.Length;i++) _projected[i] = Project(points[i]);
             if (mode != 0) {
+                bool hasNormals = normals.Length == points.Length;
+                bool hasColors = colors.Length == points.Length;
+                bool showUv = debugMode == 3 && uv.Length == points.Length;
+                var cameraMatrix = view?.ToCamera ?? rotation;
+                var normalMatrix = Matrix4x4.Invert(cameraMatrix, out var inverse)
+                    ? Matrix4x4.Transpose(inverse) : rotation;
+                var light = Vector3.Normalize(new Vector3(-.35f,.45f,1));
                 for (int i=0;i+2<triangles.Length;i+=3) {
-                    var a=_projected[triangles[i]]; var b=_projected[triangles[i+1]]; var c=_projected[triangles[i+2]];
+                    int ia=triangles[i], ib=triangles[i+1], ic=triangles[i+2];
+                    var a=_projected[ia]; var b=_projected[ib]; var c=_projected[ic];
                     if(!Finite(a)||!Finite(b)||!Finite(c)) continue;
-                    var normal=Vector3.Cross(b-a,c-a);
-                    if (normal.LengthSquared()<1e-12f) continue;
-                    normal=Vector3.Normalize(normal);
-                    float shade=.28f+.72f*Math.Abs(Vector3.Dot(normal,Vector3.Normalize(new Vector3(-.35f,-.45f,1))));
-                    Vector3 fallback=new(.52f,.72f,.79f);
-                    bool hasColor=colors.Length==points.Length;
-                    var ca=hasColor?colors[triangles[i]]:fallback;
-                    var cb=hasColor?colors[triangles[i+1]]:fallback;
-                    var cc=hasColor?colors[triangles[i+2]]:fallback;
-                    Triangle(a,b,c,ca,cb,cc,shade);
+                    var face = Vector3.TransformNormal(Vector3.Cross(points[ib]-points[ia], points[ic]-points[ia]), normalMatrix);
+                    if (face.LengthSquared() < 1e-20f || !Finite(face)) continue;
+                    face = Vector3.Normalize(face);
+                    Vector3 CornerColor(int index) {
+                        var normal = hasNormals ? Vector3.TransformNormal(normals[index], normalMatrix) : face;
+                        normal = Finite(normal) && normal.LengthSquared() > 1e-20f ? Vector3.Normalize(normal) : face;
+                        var color = hasColors ? colors[index] : new Vector3(.52f,.72f,.79f);
+                        return debugMode switch {
+                            1 => color,
+                            2 => normal * .5f + new Vector3(.5f),
+                            _ => color * (.28f+.72f*Math.Abs(Vector3.Dot(normal,light)))
+                        };
+                    }
+                    Triangle(a,b,c,CornerColor(ia),CornerColor(ib),CornerColor(ic),
+                        showUv ? (uv[ia],uv[ib],uv[ic]) : null, view is { Perspective: true });
                 }
             }
             if (mode != 1 || triangles.Length==0)
@@ -95,7 +108,7 @@ internal sealed class PreviewRasterizer {
                 if (az > near) a = Vector3.Lerp(a, b, (near - az) / (bz - az));
                 else if (bz > near) b = Vector3.Lerp(a, b, (near - az) / (bz - az));
             }
-            Line(project(a), project(b), true, 0, color);
+            Line(project(a), project(b), true, 0, color, smooth:true);
         }
         for (int i = -extent; i <= extent; i++) {
             float px = x + i * step, pz = z + i * step;
@@ -108,7 +121,8 @@ internal sealed class PreviewRasterizer {
     private static float Cross(Vector3 a,Vector3 b,float x,float y) =>
         (b.X-a.X)*(y-a.Y)-(b.Y-a.Y)*(x-a.X);
 
-    private void Triangle(Vector3 a,Vector3 b,Vector3 c,Vector3 ca,Vector3 cb,Vector3 cc,float shade) {
+    private void Triangle(Vector3 a,Vector3 b,Vector3 c,Vector3 ca,Vector3 cb,Vector3 cc,
+        (Vector2 A, Vector2 B, Vector2 C)? uv, bool perspective) {
         float area=Cross(a,b,c.X,c.Y);
         if(Math.Abs(area)<1e-6f) return;
         int left=Math.Max(0,(int)MathF.Floor(Math.Min(a.X,Math.Min(b.X,c.X))));
@@ -122,18 +136,45 @@ internal sealed class PreviewRasterizer {
             int index=y*_width+x;
             if(z>_depth[index]) {
                 _depth[index]=z;
-                var rgb=Vector3.Clamp((ca*u+cb*v+cc*w)*shade,Vector3.Zero,Vector3.One);
+                if (perspective) {
+                    u *= a.Z / z;
+                    v *= b.Z / z;
+                    w *= c.Z / z;
+                }
+                var rgb = ca*u+cb*v+cc*w;
+                if (uv is { } texcoords) {
+                    var st=texcoords.A*u+texcoords.B*v+texcoords.C*w;
+                    float tile=MathF.Floor(st.X*10)+MathF.Floor(st.Y*10);
+                    rgb=new Vector3(tile % 2 == 0 ? .8f : .2f);
+                }
+                rgb=Vector3.Clamp(rgb,Vector3.Zero,Vector3.One);
                 _pixels[index]=unchecked((int)0xff000000)|((int)(rgb.X*255)<<16)|((int)(rgb.Y*255)<<8)|(int)(rgb.Z*255);
             }
         }
     }
     private static bool Finite(Vector3 p)=>float.IsFinite(p.X)&&float.IsFinite(p.Y)&&float.IsFinite(p.Z);
-    private void Line(Vector3 a,Vector3 b,bool depthTest,float viewDepthTolerance,int color=EdgeColor) {
+    private void Line(Vector3 a,Vector3 b,bool depthTest,float viewDepthTolerance,int color=EdgeColor,bool smooth=false) {
         if(!Finite(a)||!Finite(b))return;
         // Clip to viewport before stepping to bound work even when highly zoomed.
         float dx=b.X-a.X,dy=b.Y-a.Y,low=0,high=1;
         if(!Clip(-dx,a.X,ref low,ref high)||!Clip(dx,_width-1-a.X,ref low,ref high)||
            !Clip(-dy,a.Y,ref low,ref high)||!Clip(dy,_height-1-a.Y,ref low,ref high)) return;
+        if (smooth) {
+            bool steep = Math.Abs(dy) > Math.Abs(dx);
+            float start = steep ? a.Y : a.X, change = steep ? dy : dx;
+            if (Math.Abs(change) < 1e-6f) return;
+            float startPixel = start + change * low, endPixel = start + change * high;
+            for (int major = (int)MathF.Ceiling(Math.Min(startPixel,endPixel));
+                 major <= (int)MathF.Floor(Math.Max(startPixel,endPixel)); major++) {
+                var p = Vector3.Lerp(a,b,(major-start)/change);
+                float minor = steep ? p.X : p.Y;
+                int floor = (int)MathF.Floor(minor);
+                float fraction = minor-floor;
+                GridPixel(steep ? floor : major,steep ? major : floor,p.Z,color,1-fraction);
+                GridPixel(steep ? floor+1 : major,steep ? major : floor+1,p.Z,color,fraction);
+            }
+            return;
+        }
         int count=Math.Max(1,(int)MathF.Ceiling(Math.Max(Math.Abs(dx),Math.Abs(dy))*(high-low)));
         for(int i=0;i<=count;i++) {
             var p=Vector3.Lerp(a,b,low+(high-low)*i/count);
@@ -142,6 +183,17 @@ internal sealed class PreviewRasterizer {
             int k=y*_width+x;
             if(!depthTest || p.Z+(viewDepthTolerance)>=_depth[k]) _pixels[k]=color;
         }
+    }
+    private void GridPixel(int x,int y,float z,int color,float coverage) {
+        if ((uint)x >= (uint)_width || (uint)y >= (uint)_height || coverage <= 0) return;
+        int k = y * _width + x;
+        if (z < _depth[k]) return;
+        int background = _pixels[k];
+        int Blend(int shift) {
+            int from = (background >> shift) & 255, to = (color >> shift) & 255;
+            return (int)MathF.Round(from + (to - from) * coverage);
+        }
+        _pixels[k] = unchecked((int)0xff000000) | (Blend(16) << 16) | (Blend(8) << 8) | Blend(0);
     }
     private static bool Clip(float p,float q,ref float low,ref float high) {
         if(p==0) return q>=0;

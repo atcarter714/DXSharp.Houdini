@@ -11,6 +11,12 @@ internal static class StudioSplitter {
         var thumb = new Thumb { Style = (Style)Application.Current.Resources["StudioSplitterStyle"] };
         AutomationProperties.SetName(thumb, name);
         ToolTipService.SetToolTip(thumb, $"{name}. Drag or use the Left and Right arrow keys.");
+        var normal = thumb.Background;
+        var accent = (Microsoft.UI.Xaml.Media.Brush)Application.Current.Resources["StudioAccentBrush"];
+        thumb.PointerEntered += (_, _) => thumb.Background = accent;
+        thumb.PointerExited += (_, _) => { if (!thumb.IsDragging) thumb.Background = normal; };
+        thumb.DragStarted += (_, _) => thumb.Background = accent;
+        thumb.DragCompleted += (_, _) => thumb.Background = normal;
         thumb.DragDelta += (_, args) => resize(args.HorizontalChange);
         thumb.KeyDown += (_, args) => {
             if (args.Key is not (VirtualKey.Left or VirtualKey.Right)) return;

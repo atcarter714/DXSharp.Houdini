@@ -111,7 +111,7 @@ internal sealed partial class StudioWindow : Window {
     private bool _started;
     private readonly Dictionary<string,TreeViewNode> _treeNodes=new(StringComparer.Ordinal);
     private sealed record SceneEntry(string Path,bool IsSop,string Category="",string Type="",string ChildCategory="",string[]? Inputs=null) {
-        public override string ToString()=>Path.Split('/').Last()+(string.IsNullOrEmpty(Type)?"":$" · {Type}");
+        public override string ToString()=>Path[(Path.LastIndexOf('/') + 1)..];
     }
     private readonly Dictionary<string,SceneEntry> _sceneEntries=new(StringComparer.Ordinal);
     private readonly ComboBox _operators = new() { PlaceholderText = "Select SOP operator", MaxWidth = 245 };
@@ -175,6 +175,7 @@ internal sealed partial class StudioWindow : Window {
     private readonly TextBox _directory = new() { PlaceholderText = "Paste bridge directory from Houdini Python Shell", MinWidth = 180 };
     private readonly TextBlock _status = new() { Text = "Disconnected", TextWrapping = TextWrapping.Wrap };
     private readonly TreeView _nodes = new() { SelectionMode = TreeViewSelectionMode.Single };
+    private readonly NodeNetworkView _networkView = new() { Visibility=Visibility.Collapsed };
     private readonly StackPanel _parameters = new() { Spacing = 6 };
     private readonly Canvas _viewport = new() { Background = new SolidColorBrush( ColorHelper.FromArgb(255, 18, 23, 31) ) };
     private readonly Slider _yaw = new() { Minimum = -180, Maximum = 180, Value = 35, Header = "Orbit yaw" };
@@ -199,7 +200,7 @@ internal sealed partial class StudioWindow : Window {
         string category=_sceneEntries.TryGetValue(network,out var entry)?entry.ChildCategory:"";
         _context.Text=(string.IsNullOrEmpty(category)?"Network":category)+" · "+network;
         var selected = _nodes.SelectedNode?.Content as SceneEntry;
-        _selectionTitle.Text = selected?.ToString() ?? "Node inspector";
+        _selectionTitle.Text = selected is null ? "Node inspector" : $"{selected} · {selected.Type}";
         _selectionPath.Text = selected?.Path ?? "Select a node to see its network and inputs.";
         _inputLinks.Children.Clear();
         if (selected is { Inputs.Length: > 0 }) {
@@ -220,6 +221,19 @@ internal sealed partial class StudioWindow : Window {
                 return Task.CompletedTask;
             }));
         }
+        UpdateNetworkView();
+    }
+    private void UpdateNetworkView() {
+        if (_networkView.Visibility != Visibility.Visible) return;
+        string network = Network ?? ContextRoot;
+        string prefix = network + "/";
+        var nodes = _sceneEntries.Values
+            .Where(node => node.Path.StartsWith(prefix, StringComparison.Ordinal) &&
+                !node.Path.AsSpan(prefix.Length).Contains('/'))
+            .OrderBy(node => node.Path, StringComparer.Ordinal)
+            .Select(node => new NodeNetworkView.Node(node.Path, node.ToString(), node.Type, node.Inputs ?? []))
+            .ToArray();
+        _networkView.Show(network, network != ContextRoot, nodes, (_nodes.SelectedNode?.Content as SceneEntry)?.Path);
     }
     private readonly TabView _workspace = new() { IsAddTabButtonVisible=false, TabWidthMode=TabViewWidthMode.SizeToContent };
     private async Task NavigateToAsync(string path) {
@@ -272,6 +286,7 @@ internal sealed partial class StudioWindow : Window {
             .Select(p => new Vector3(p[0].GetSingle(), p[1].GetSingle(), p[2].GetSingle())).ToArray();
         _edges = data.GetProperty("edges").EnumerateArray().Select(e => (e[0].GetInt32(), e[1].GetInt32())).ToArray();
         _triangles = data.GetProperty("triangles").EnumerateArray().Select(i => i.GetInt32()).ToArray();
+        ReadPreviewAttributes(data);
         _lopPath.Text = data.GetProperty("source").GetString();
         DetachView();
         _panX = _panY = 0;
@@ -315,7 +330,7 @@ internal sealed partial class StudioWindow : Window {
         settingsPanel.Children.Add(new TextBlock { Text="Preview quality" });
         settingsPanel.Children.Add(_quality);
         settingsPanel.Children.Add(new TextBlock {Text="Rendering backend"});settingsPanel.Children.Add(_backend);
-        settingsPanel.Children.Add(new TextBlock {Text="GPU debug shading (Shaded mode)"});settingsPanel.Children.Add(_gpuMode);
+        settingsPanel.Children.Add(new TextBlock {Text="Preview shading"});settingsPanel.Children.Add(_gpuMode);
         foreach(var entry in new[]{("Exposure (EV)",_exposure),("Roughness",_roughness),("Metallic",_metallic)}) {
             settingsPanel.Children.Add(new TextBlock{Text=entry.Item1});settingsPanel.Children.Add(entry.Item2);
             entry.Item2.ValueChanged+=(_,_)=>Draw();
@@ -365,9 +380,11 @@ internal sealed partial class StudioWindow : Window {
         left.RowDefinitions.Add(new() { Height = new GridLength(1, GridUnitType.Star) });
         left.Children.Add(_controls);
         Grid.SetRow(_nodes, 1); left.Children.Add(_nodes);
+        ScrollViewer.SetVerticalScrollBarVisibility(_nodes, ScrollBarVisibility.Visible);
         var leftTabs = new Pivot();
         leftTabs.Items.Add(new PivotItem { Header="Scene", Content=left });
-        leftTabs.Items.Add(new PivotItem { Header="Library", Content=new ScrollViewer { Content=library } });
+        leftTabs.Items.Add(new PivotItem { Header="Library", Content=new ScrollViewer {
+            Content=library, VerticalScrollBarVisibility=ScrollBarVisibility.Visible } });
         var leftPanel = StudioPanel(leftTabs);
         root.Children.Add(leftPanel);
         var center = new Grid { RowSpacing = 8, VerticalAlignment=VerticalAlignment.Stretch };
@@ -382,9 +399,36 @@ internal sealed partial class StudioWindow : Window {
         var viewportHost = new Grid();
         viewportHost.Children.Add(_viewport);
         viewportHost.Children.Add(_viewportHint);
+        viewportHost.Children.Add(_networkView);
+        _networkView.NodeInvoked += async path => await RunAsync(() => NavigateToAsync(path));
+        _networkView.ParentInvoked += async () => await RunAsync(async () => {
+            string network = Network ?? ContextRoot;
+            if (network == ContextRoot) return;
+            string parent = network[..network.LastIndexOf('/')];
+            if (parent == ContextRoot) {
+                _nodes.SelectedNode = null;
+                await InspectSelectionAsync();
+            } else {
+                await NavigateToAsync(parent);
+            }
+        });
         Grid.SetRow(viewportHost,1); center.Children.Add(viewportHost);
         var camera = new StackPanel { Spacing = 4 };
         var tools = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        var showNetwork = new ToggleButton { Content="Network" };
+        showNetwork.Checked += (_, _) => {
+            _networkView.Visibility = Visibility.Visible;
+            _nativeView.IsSuspended = true;
+            _viewport.Visibility = Visibility.Collapsed;
+            _viewportHint.Visibility = Visibility.Collapsed;
+            UpdateNetworkView();
+        };
+        showNetwork.Unchecked += (_, _) => {
+            _networkView.Visibility = Visibility.Collapsed;
+            _viewport.Visibility = Visibility.Visible;
+            Draw();
+        };
+        tools.Children.Add(showNetwork);
         tools.Children.Add(_shading);
         _shading.SelectionChanged += (_, _) => Draw();
         tools.Children.Add(Button("◎ Frame", () => { DetachView(); _panX = _panY = 0; _zoom.Value = 1; Draw(); return Task.CompletedTask; }));
@@ -405,7 +449,8 @@ internal sealed partial class StudioWindow : Window {
         var sync = new StackPanel { Orientation=Orientation.Horizontal, Spacing=10 };
         sync.Children.Add(_live); sync.Children.Add(_followView); sync.Children.Add(_renderTime); sync.Children.Add(_viewStatus);
         camera.Children.Add(new ScrollViewer { Content=sync, HorizontalScrollMode=ScrollMode.Auto, HorizontalScrollBarVisibility=ScrollBarVisibility.Auto, VerticalScrollMode=ScrollMode.Disabled });
-        ToolTipService.SetToolTip(_viewport,"Left drag to orbit. Middle or right drag to pan. Scroll to zoom.");
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetHelpText(_viewport,
+            "Left drag to orbit. Middle or right drag to pan. Scroll to zoom.");
         var io = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
         io.Children.Add(_file);
         io.Children.Add(Button("… Browse", BrowseAsync));
@@ -422,36 +467,16 @@ internal sealed partial class StudioWindow : Window {
         inspector.Children.Add(parmTools);
         inspector.Children.Add(_autoApply);
         inspector.Children.Add(_parameters);
-        var scroll = new ScrollViewer { Content = inspector, VerticalScrollBarVisibility=ScrollBarVisibility.Visible, HorizontalScrollMode=ScrollMode.Disabled, Padding=new Thickness(0,0,10,0) };
-        // Separate large scroll target from WinUI's narrow overlay scrollbar.
-        var scrollBar=new Microsoft.UI.Xaml.Controls.Primitives.ScrollBar { Orientation=Orientation.Vertical, Width=16, Minimum=0, SmallChange=48 };
-        var inspectorGrid=new Grid { ColumnSpacing=4 };
-        inspectorGrid.ColumnDefinitions.Add(new() { Width=new GridLength(1,GridUnitType.Star) });
-        inspectorGrid.ColumnDefinitions.Add(new() { Width=GridLength.Auto });
-        inspectorGrid.Children.Add(scroll); Grid.SetColumn(scrollBar,1); inspectorGrid.Children.Add(scrollBar);
-        scroll.VerticalScrollBarVisibility=ScrollBarVisibility.Hidden;
-        bool updatingScroll=false;
-        void UpdateScroll() {
-            updatingScroll=true;
-            scrollBar.Maximum=Math.Max(0,scroll.ScrollableHeight);
-            scrollBar.ViewportSize=scroll.ViewportHeight;
-            scrollBar.LargeChange=Math.Max(48,scroll.ViewportHeight*.8);
-            scrollBar.Value=scroll.VerticalOffset;
-            updatingScroll=false;
-        }
-        scroll.ViewChanged+=(_,_)=>UpdateScroll();
-        scroll.SizeChanged+=(_,_)=>UpdateScroll();
-        inspector.SizeChanged+=(_,_)=>UpdateScroll();
-        scrollBar.ValueChanged+=(_,e)=>{if(!updatingScroll)scroll.ChangeView(null,e.NewValue,null,true);};
         var tabs = new Pivot();
-        tabs.Items.Add(new PivotItem { Header = "Parameters", Content = inspectorGrid });
+        tabs.Items.Add(new PivotItem { Header = "Parameters" });
         var attrs = new StackPanel { Spacing = 8, Padding = new Thickness(8) };
         attrs.Children.Add(Button("Read attributes", ReadAttributesAsync));
         _attributeStatus.Style=StudioResource<Style>("StudioCaptionStyle");
         attrs.Children.Add(_attributeStatus);
         attrs.Children.Add(_attributeRows);
-        tabs.Items.Add(new PivotItem { Header = "Attributes", Content = new ScrollViewer { Content = attrs } });
+        tabs.Items.Add(new PivotItem { Header = "Attributes" });
         var right = new Grid { RowSpacing=6 };
+        right.RowDefinitions.Add(new() { Height=GridLength.Auto });
         right.RowDefinitions.Add(new() { Height=GridLength.Auto });
         right.RowDefinitions.Add(new() { Height=new GridLength(1,GridUnitType.Star) });
         _selectionTitle.Style=StudioResource<Style>("StudioTitleStyle");
@@ -460,6 +485,15 @@ internal sealed partial class StudioWindow : Window {
         summary.Children.Add(_selectionTitle); summary.Children.Add(_selectionPath); summary.Children.Add(_inputLinks);
         right.Children.Add(new ScrollViewer { Content=summary, MaxHeight=150 });
         Grid.SetRow(tabs,1); right.Children.Add(tabs);
+        var scroll = new ScrollView { Content=inspector, VerticalScrollBarVisibility=ScrollingScrollBarVisibility.Visible,
+            VerticalScrollMode=ScrollingScrollMode.Enabled, HorizontalScrollMode=ScrollingScrollMode.Disabled };
+        var immediateScroll = new ScrollingScrollOptions(ScrollingAnimationMode.Disabled, ScrollingSnapPointsMode.Ignore);
+        tabs.SelectionChanged += (_, _) => {
+            scroll.Content = tabs.SelectedIndex == 1 ? attrs : inspector;
+            scroll.ScrollTo(0,0,immediateScroll);
+        };
+        Grid.SetRow(scroll,2);
+        right.Children.Add(scroll);
         var rightPanel = StudioPanel(right);
         Grid.SetColumn(rightPanel, 4); root.Children.Add(rightPanel);
         void ResizePanels() {
@@ -490,7 +524,14 @@ internal sealed partial class StudioWindow : Window {
         settingsPanel.Children.Add(Button("Save settings",()=>{SavePreferences(); _status.Text="Settings saved: "+SettingsFile; return Task.CompletedTask;}));
         settingsPanel.Children.Add(new TextBlock { Text=SettingsFile, TextWrapping=TextWrapping.Wrap });
         settingsPanel.Children.Add(new TextBlock { Text="Inspector width, shading, preview quality, live edit and camera follow preferences persist on close.", TextWrapping=TextWrapping.Wrap });
-        var settingsTab=new TabViewItem { Header="Settings", IsClosable=false, Content=new ScrollViewer { Content=settingsPanel } };
+        var settingsPage=new ScrollViewer { Content=settingsPanel, Padding=new Thickness(16) };
+        var gear = new ToggleButton {
+            Style=StudioResource<Style>("StudioIconButtonStyle"),
+            Content=new FontIcon { Glyph="\uE713", FontSize=17 },
+            VerticalAlignment=VerticalAlignment.Center, Margin=new Thickness(0,4,12,0)
+        };
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(gear,"Settings");
+        ToolTipService.SetToolTip(gear,"Settings");
         // Keep the tab strip in an Auto row and the active workspace in a
         // finite Star row. TabView's content presenter must not measure our
         // entire editor at its minimum desired height.
@@ -500,16 +541,18 @@ internal sealed partial class StudioWindow : Window {
         shell.RowDefinitions.Add(new() { Height=GridLength.Auto });
         shell.RowDefinitions.Add(new() { Height=new GridLength(1,GridUnitType.Star) });
         shell.RowDefinitions.Add(new() { Height=GridLength.Auto });
-        shell.Children.Add(headerScroll);
+        var commandBar = new Grid { ColumnSpacing=8 };
+        commandBar.ColumnDefinitions.Add(new() { Width=new GridLength(1,GridUnitType.Star) });
+        commandBar.ColumnDefinitions.Add(new() { Width=GridLength.Auto });
+        commandBar.Children.Add(headerScroll);
+        Grid.SetColumn(gear,1); commandBar.Children.Add(gear);
+        shell.Children.Add(commandBar);
         var workspace=_workspace;
         var sceneTab=new TabViewItem { Header="Scene", IsClosable=false };
         var projectPage=(FrameworkElement)projectTab.Content!;
-        var settingsPage=(FrameworkElement)settingsTab.Content!;
         projectTab.Content=null;
-        settingsTab.Content=null;
         workspace.TabItems.Add(sceneTab);
         workspace.TabItems.Add(projectTab);
-        workspace.TabItems.Add(settingsTab);
         Grid.SetRow(workspace,1); shell.Children.Add(workspace);
         var pageHost=new Grid { HorizontalAlignment=HorizontalAlignment.Stretch, VerticalAlignment=VerticalAlignment.Stretch };
         Grid.SetRow(pageHost,2);
@@ -526,11 +569,15 @@ internal sealed partial class StudioWindow : Window {
             pageHost.Children.Add(page);
         }
         void SelectWorkspace() {
-            _sceneVisible=workspace.SelectedIndex==0;_nativeView.IsSuspended=!_sceneVisible||_nativeView.Visibility!=Visibility.Visible;
+            int active = gear.IsChecked==true ? 2 : workspace.SelectedIndex;
+            _sceneVisible=active==0;
+            _nativeView.IsSuspended=!_sceneVisible||_nativeView.Visibility!=Visibility.Visible||showNetwork.IsChecked==true;
             for(int i=0;i<pages.Length;i++)
-                pages[i].Visibility=i==workspace.SelectedIndex?Visibility.Visible:Visibility.Collapsed;
+                pages[i].Visibility=i==active?Visibility.Visible:Visibility.Collapsed;
         }
-        workspace.SelectionChanged+=(_,_)=>SelectWorkspace();
+        workspace.SelectionChanged+=(_,_)=>{ gear.IsChecked=false; SelectWorkspace(); };
+        gear.Checked+=(_,_)=>SelectWorkspace();
+        gear.Unchecked+=(_,_)=>SelectWorkspace();
         workspace.SelectedIndex=0;
         SelectWorkspace();
         Content=shell;
@@ -573,7 +620,7 @@ internal sealed partial class StudioWindow : Window {
         _viewport.PointerCaptureLost += (_, _) => _drag = null;
         _viewport.PointerWheelChanged += (_, e) => {
             if(Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(Windows.System.VirtualKey.Control).HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down)) {
-                scroll.ChangeView(null,Math.Clamp(scroll.VerticalOffset-e.GetCurrentPoint(_viewport).Properties.MouseWheelDelta,0,scroll.ScrollableHeight),null,true); e.Handled=true; return;
+                scroll.ScrollTo(0,Math.Clamp(scroll.VerticalOffset-e.GetCurrentPoint(_viewport).Properties.MouseWheelDelta,0,scroll.ScrollableHeight),immediateScroll); e.Handled=true; return;
             }
             DetachView();
             _zoom.Value = Math.Clamp(_zoom.Value * Math.Pow(1.12, e.GetCurrentPoint(_viewport).Properties.MouseWheelDelta / 120.0), _zoom.Minimum, _zoom.Maximum);
@@ -675,6 +722,7 @@ internal sealed partial class StudioWindow : Window {
         _status.Text = $"Connected: Houdini {result.GetProperty("version").GetString()} | {result.GetProperty("scene").GetString()}";
         await RefreshAsync();
         await ReadProjectAsync();
+        Draw();
     }
     private async Task RefreshAsync() {
         string? selected = _nodes.SelectedNode?.Content is SceneEntry entry?entry.Path:null;
@@ -700,8 +748,9 @@ internal sealed partial class StudioWindow : Window {
             string prefix="";
             foreach(string part in path.Split('/',StringSplitOptions.RemoveEmptyEntries)) {
                 prefix+="/"+part;
+                if (prefix == root) continue;
                 if(!_treeNodes.TryGetValue(prefix,out var node)) {
-                    node=new TreeViewNode { Content=_sceneEntries.GetValueOrDefault(prefix)??new SceneEntry(prefix,false), IsExpanded=prefix==root||expanded.Contains(prefix)||!string.IsNullOrWhiteSpace(_filter.Text) };
+                    node=new TreeViewNode { Content=_sceneEntries.GetValueOrDefault(prefix)??new SceneEntry(prefix,false), IsExpanded=expanded.Contains(prefix)||!string.IsNullOrWhiteSpace(_filter.Text) };
                     _treeNodes.Add(prefix,node);
                     if(parent==null) _nodes.RootNodes.Add(node); else parent.Children.Add(node);
                 }
@@ -768,9 +817,7 @@ internal sealed partial class StudioWindow : Window {
         _nodeId=data.GetProperty("nodeId").GetInt64(); _scene=data.GetProperty("scene").GetString();
         _points = data.GetProperty("positions").EnumerateArray().Select(p =>
             new Vector3(p[0].GetSingle(), p[1].GetSingle(), p[2].GetSingle())).ToArray();
-        _colors=data.TryGetProperty("colors",out var colors)?colors.EnumerateArray().Select(p=>new Vector3(p[0].GetSingle(),p[1].GetSingle(),p[2].GetSingle())).ToArray():[];
-        _normals=data.TryGetProperty("normals",out var ns)?ns.EnumerateArray().Select(v=>new Vector3(v[0].GetSingle(),v[1].GetSingle(),v[2].GetSingle())).ToArray():[];
-        _uvs=data.TryGetProperty("uv",out var uv)?uv.EnumerateArray().Select(v=>new Vector2(v[0].GetSingle(),v[1].GetSingle())).ToArray():[];
+        ReadPreviewAttributes(data);
         _triangles = data.TryGetProperty("triangles", out var triangles) ? triangles.EnumerateArray().Select(x => x.GetInt32()).ToArray() : [];
         _edges = data.GetProperty("edges").EnumerateArray().Select(e => (e[0].GetInt32(), e[1].GetInt32())).ToArray();
         Draw();
@@ -783,6 +830,15 @@ internal sealed partial class StudioWindow : Window {
         if (Selected != path) return;
         _parameters.Children.Clear();
         foreach (var p in parms.EnumerateArray()) AddParameter(path,p);
+    }
+
+    private void ReadPreviewAttributes(JsonElement data) {
+        Vector3[] ReadVectors(string name) => data.TryGetProperty(name, out var values)
+            ? values.EnumerateArray().Select(v => new Vector3(v[0].GetSingle(), v[1].GetSingle(), v[2].GetSingle())).ToArray() : [];
+        _colors = ReadVectors("colors");
+        _normals = ReadVectors("normals");
+        _uvs = data.TryGetProperty("uv", out var uv)
+            ? uv.EnumerateArray().Select(v => new Vector2(v[0].GetSingle(), v[1].GetSingle())).ToArray() : [];
     }
 
     private void AddParameter(string path, JsonElement p) {
@@ -967,7 +1023,9 @@ internal sealed partial class StudioWindow : Window {
         return new(m[0],m[1],m[2],m[3],m[4],m[5],m[6],m[7],m[8],m[9],m[10],m[11],m[12],m[13],m[14],m[15]);
     }
     private async Task MatchViewAsync() {
-        var view=await Request(new { action="view", path=Selected });
+        string? path = Selected ?? SelectedStage;
+        var view=await Request(new { action="view", path });
+        if ((Selected ?? SelectedStage) != path) return;
         var m=view.GetProperty("rotation").EnumerateArray().Select(x=>x.GetSingle()).ToArray();
         var rotation=Matrix4x4.Transpose(new Matrix4x4(m[0],m[1],m[2],0,m[3],m[4],m[5],0,m[6],m[7],m[8],0,0,0,0,1));
         SyncedView? projected=null;
@@ -980,6 +1038,7 @@ internal sealed partial class StudioWindow : Window {
         if(_syncedRotation!=rotation||_syncedView!=projected) { _syncedRotation=rotation; _syncedView=projected; Draw(); }
     }
     private void Draw() {
+        if (_networkView.Visibility == Visibility.Visible) return;
         if(_drawPending || _viewport.ActualWidth<=0 || _viewport.ActualHeight<=0) return;
         _drawPending=true;
         DispatcherQueue.TryEnqueue(()=>{
@@ -997,7 +1056,9 @@ internal sealed partial class StudioWindow : Window {
             try {if(DrawGpu(rotation))return;} catch(Exception error){_gpuFailed=true;_backend.SelectedIndex=1;_status.Text="Preview fallback: "+error.Message;}
             _nativeView.IsSuspended=true;_nativeView.Visibility=Visibility.Collapsed;_preview.Visibility=Visibility.Visible;
             _preview.Width=_viewport.ActualWidth; _preview.Height=_viewport.ActualHeight;
-            _preview.Source=_raster.Render((int)(_viewport.ActualWidth*factor),(int)(_viewport.ActualHeight*factor),_points,_edges,_triangles,_colors,rotation,_zoom.Value,_panX*factor,_panY*factor,Math.Max(0,_shading.SelectedIndex),_syncedView,_workspaceState.ShowGroundGrid);
+            _preview.Source=_raster.Render((int)(_viewport.ActualWidth*factor),(int)(_viewport.ActualHeight*factor),
+                _points,_edges,_triangles,_colors,_normals,_uvs,rotation,_zoom.Value,_panX*factor,_panY*factor,
+                Math.Max(0,_shading.SelectedIndex),Math.Max(0,_gpuMode.SelectedIndex),_syncedView,_workspaceState.ShowGroundGrid);
             _renderTime.Text=_points.Length == 0 ? "" : $"{watch.Elapsed.TotalMilliseconds:F0} ms · CPU"+(_workspaceState.ShowGroundGrid?" · Ground grid":_backend.SelectedIndex==0?" fallback":"");
         });
     }

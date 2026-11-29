@@ -9,6 +9,13 @@ build/
 *.hip
 *.hiplc
 *.hipnc
+!samples/scenes/**/*.hip
+!samples/scenes/**/*.hiplc
+!samples/scenes/**/*.hipnc
+!tests/fixtures/houdini/**/*.hip
+!tests/fixtures/houdini/**/*.hiplc
+!tests/fixtures/houdini/**/*.hipnc
+**/backup/
 *.dll
 *.so
 *.dylib

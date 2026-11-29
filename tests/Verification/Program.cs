@@ -54,6 +54,14 @@ var material=MaterialProcessor.Translate(new("/mat/rock","UsdPreviewSurface",new
 }));
 Check(material.Textures.ContainsKey("baseColor")&&material.Roughness==.6f&&material.Diagnostics.Length==1,"Material translation.");
 Console.WriteLine("PASS: seam expansion, material translation and DXAM round trip/checksum.");
+using (var json = new MemoryStream()) {
+    new MaterialManifest(MaterialManifest.CurrentVersion, [material]).Write(json);
+    json.Position = 0;
+    var loaded = MaterialManifest.Read(json).Materials.Single();
+    Check(loaded.Path == material.Path && loaded.BaseColor == material.BaseColor &&
+        loaded.Roughness == material.Roughness && loaded.Textures["baseColor"].Texture == material.Textures["baseColor"].Texture &&
+        loaded.Diagnostics.SequenceEqual(material.Diagnostics), "Runtime material manifest round trip.");
+}
 
 Throws<InvalidDataException>(()=>GeometryProcessor.Compile(sourceMesh,[new("Cd",AttributeDomain.Point,3,[1,2])]));
 Throws<InvalidDataException>(()=>GeometryProcessor.Compile(new MeshTopology(points,[0,1,2,3],[4]),[]));

@@ -29,6 +29,7 @@ internal sealed partial class StudioWindow {
         panel.Children.Add(_lopPath);
         panel.Children.Add(Button("Inspect Solaris stage", () => InspectStageAsync(saveReport:false)));
         panel.Children.Add(Button("Save stage report", () => InspectStageAsync(saveReport:true)));
+        panel.Children.Add(Button("Export DXSharp materials", ExportMaterialsAsync));
         panel.Children.Add(_pipelineReport);
         panel.Children.Add(_stagePrims);
         _stagePrims.SelectionChanged += (_, _) => {
@@ -94,6 +95,24 @@ internal sealed partial class StudioWindow {
         foreach(string extension in extensions)picker.FileTypeFilter.Add(extension);
         WinRT.Interop.InitializeWithWindow.Initialize(picker,WinRT.Interop.WindowNative.GetWindowHandle(this));
         return (await picker.PickSingleFileAsync())?.Path;
+    }
+
+    private async Task ExportMaterialsAsync() {
+        var stage = await Request(new { action="inspect_stage", path=_lopPath.Text.Trim() });
+        var materials = SceneJson.TranslateMaterials(stage);
+        if (materials.Length == 0) {
+            _pipelineReport.Text = _status.Text = "The composed stage contains no USD Material prims.";
+            return;
+        }
+        string? path = await SaveAssetAsync("DXSharp material manifest", ".json", "materials.dxmaterials");
+        if (path is null) return;
+        var manifest = new MaterialManifest(MaterialManifest.CurrentVersion, materials);
+        using (var json = new MemoryStream()) {
+            manifest.Write(json);
+            await File.WriteAllBytesAsync(path, json.ToArray(), _lifetime.Token);
+        }
+        _materials.ItemsSource = materials;
+        _pipelineReport.Text = _status.Text = $"Exported {materials.Length} materials · {materials.Sum(m => m.Diagnostics.Length)} diagnostics → {path}";
     }
     private async Task LoadCompiledAsync() {
         string? path=await OpenAssetAsync(".dxam");

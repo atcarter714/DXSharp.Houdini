@@ -61,7 +61,10 @@ public static class GeometryProcessor {
         for(int c=0;c<corners.Length;c++) {
             int p=corners[c],f=c/3;
             Vector3 n=Unit(smooth[p]);Vector4 cd=Vector4.One;Vector2 st=Vector2.Zero;
-            if(normal!=null){var v=Read(normal,p,c,f);n=Unit(new(v[0],v[1],v[2]));}
+            if(normal!=null) {
+                var v=Read(normal,p,c,f);
+                if(v[0]!=0 || v[1]!=0 || v[2]!=0) n=Unit(new(v[0],v[1],v[2]));
+            }
             if(color!=null){var v=Read(color,p,c,f);cd=new(v[0],v[1],v[2],v.Length==4?v[3]:1);}
             if(uv!=null){var v=Read(uv,p,c,f);st=new(v[0],v[1]);}
             var vertex=new RenderVertex(points[p],n,cd,st);

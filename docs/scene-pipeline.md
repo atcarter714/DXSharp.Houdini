@@ -18,7 +18,22 @@ Review/commit updated lockfiles before using locked restore. Restart Houdini (or
 
 In Studio, use the Scene explorer's context picker to browse Objects & Geometry, Solaris, Compositing, Materials, and Output. **Find Houdini selection** switches to the context of the selected node. The inspector shows the node path and links to upstream inputs. On a SOP, **Attributes → Read attributes** groups up to eight samples per attribute by geometry owner. BGEO and DXAM actions are in **Project**.
 
+Studio previews SOP `Cd`, `N`, and `uv` in owner order (vertex, point, primitive, detail). The composed Solaris preview reads the corresponding USD `displayColor`, `normals`, and `st`, including indexed face-varying data. In **Settings → Preview shading**, select **Vertex color**, **Normals**, or **UV checker** to inspect those streams with either preview backend.
+
 The Houdini launcher shows process and bridge status. Click its icon to launch Houdini or right-click to open a HIP scene with an installed version. Drag either viewport divider to resize its side panel. **Ground grid** draws the world XZ plane in the CPU reference view and follows orbit, pan, and zoom.
+
+**Network** shows the current Houdini network as clickable nodes wired in dependency order. Select a card to update the explorer and inspector. Use the gear in the upper right for settings.
+
+## Houdini content in the repository
+
+| Path | Contents |
+| --- | --- |
+| `samples/scenes/<scene>/` | Curated demo HIP files and the USD, textures, geometry, and other inputs they need. Use `$HIP`-relative paths for dependencies. |
+| `tests/fixtures/houdini/<case>/` | Small, deterministic Houdini scenes used in validation. |
+| `houdini/otls/` | HDAs distributed by the DXSharp Houdini package. Keep authored asset definitions here and use versioned operator names for incompatible revisions. |
+| `artifacts/` | Generated renders, exports, caches, and working copies. |
+
+Keep each scene's Houdini edition extension. Add curated binaries deliberately and use Git LFS if the repository adopts it for large assets. The current `tests/testscene01.hiplc` working scene can stay in place until it is ready to become a fixture.
 
 ## Native viewport
 
@@ -45,7 +60,15 @@ DXAM v1: little-endian 32-byte header (magic DXAM, version, stride, vertex count
 4. Select a mesh in the prim list or enter its USD path, then click **Compile USD mesh**. Load the DXAM preview.
 5. Select a material from the inspected stage and click **Preview selected material**. Return to Scene workspace, choose Shaded and D3D12.
 
-The USD adapter uses Houdini's own pxr module and the composed stage; direct asset references use the resolved Sdf.AssetPath. Indexed primvars are flattened; USD interpolation maps to the four geometry domains. Material subsets map per face. The stage report preserves source metadata rather than silently converting coordinate conventions. The preview draws one selected mesh in local coordinates; whole-stage rendering and multi-material GPU draw ranges are future work. Instancing, references to externally located shader networks, graph evaluation, complex texture connections, UDIM, opdef:, OCIO and MaterialX shader generation are not qualified. The translator supports constants and direct image edges; reports unsupported edges/inputs. Single selected material is an explicit override of the entire preview, not per-face material rendering. A supported direct base-color image is uploaded and sampled; other maps are recorded but not sampled. Local file decode uses Windows imaging codecs and limits dimensions to 2048. Unresolved references must be baked or selected manually.
+The USD adapter uses Houdini's pxr module and the composed stage. Indexed primvars are flattened and material subsets map per face. DXAM stores mesh-local vertices. The mesh sidecar preserves the transform, up axis, and stage units.
+
+### Author in Solaris and load in a DXSharp app
+
+1. Create a USD Preview Surface or MaterialX Standard Surface in a Material Library LOP. Bind it to a mesh or its material subsets with an Assign Material LOP. Use the downstream LOP as the source in Studio's **Project** tab. [SideFX Solaris MaterialX workflow](https://www.sidefx.com/docs/houdini/solaris/materialx.html)
+2. Use **Export DXSharp materials** to write a versioned `.dxmaterials.json` manifest. Use **Compile USD mesh** for each triangulated mesh you want to ship. Keep the DXAM and its transform sidecar with the manifest.
+3. In the app, load the mesh with `MeshBlob.Read` and the manifest with `MaterialManifest.Read(stream)` from `DXSharp.Houdini.Geometry`. Look up each `DrawRange.Material` by its USD prim path in the manifest. Apply the runtime constants and bind supported texture channels in the app's shader.
+
+The manifest carries translated PBR constants, direct texture references with authored identifiers and resolved paths when available, and diagnostics for unsupported inputs. Ship the texture files with the app and map those identifiers to packaged assets. The Studio material preview applies a selected material to the entire preview and samples a supported base-color image through Windows imaging codecs. Portable texture packaging, procedural graph baking and per-range material rendering in Studio are follow-on work.
 
 ## Copernicus
 
@@ -64,7 +87,7 @@ dotnet msbuild eng/Hydra.proj -p:HoudiniVersion=22.0.514 -v:normal
 
 Both commands build the delegate and ABI report, publish the NativeAOT DLL, and test WARP and hardware readback in hython. Before updating your package, setup uses a temporary Houdini profile to verify the USD Render ROP menu, the empty-stage green frame, and mesh and camera movement across three husk frames. Omit the version for auto-discovery or pass `-HoudiniRoot` to the PowerShell script for a custom installation. Use `-PreferenceDirectory` or the MSBuild property `HoudiniPreferences` to install to a custom profile.
 
-Restart Houdini and select **DXSharp (Preview)** in the Solaris viewport renderer menu or in the USD Render ROP's **Render Delegate** dropdown. Visible polygon meshes render through the current view with flat blue shading and D3D12 depth testing on WARP. An empty stage still displays the green diagnostic frame. The color AOV accepts Karma's half-float beauty format and publishes one sample per pixel. The exported depth AOV still reports the far plane. The delegate accepts buffers up to 8,192 pixels on either axis with a total limit of 16,777,216 pixels. Materials, authored lights, subdivision evaluation, and instancing are outside the mesh preview. To unregister the delegate, remove the `DXSharp.Hydra.<version>.json` package at the path printed by setup and restart Houdini.
+Restart Houdini and select **DXSharp (Preview)** in the Solaris viewport renderer menu or in the USD Render ROP's **Render Delegate** dropdown. Visible polygon meshes render through the current view with authored `displayColor` and normals, using D3D12 depth testing on WARP. Meshes without those attributes use blue shading and face normals. In Solaris, the delegate leaves the background transparent for Houdini's native guides and requests host depth for overlays. Disk renders use an opaque background, including the green diagnostic frame for empty stages. The color AOV accepts Karma's half-float beauty format and publishes one sample per pixel. The float depth AOV supplies the nearest surface depth in the 0–1 range. The delegate accepts buffers up to 8,192 pixels on either axis with a total limit of 16,777,216 pixels. Materials, authored lights, subdivision evaluation, and instancing are outside the mesh preview. To unregister the delegate, remove the `DXSharp.Hydra.<version>.json` package at the path printed by setup and restart Houdini.
 
 To run the checks individually:
 

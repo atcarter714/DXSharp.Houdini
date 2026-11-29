@@ -11,26 +11,31 @@ namespace DXSharp.HydraProbe;
 // The host owns the input triangles and output pixels.
 public static unsafe class AovProbe {
     [StructLayout(LayoutKind.Sequential)]
-    private readonly record struct Vertex(Vector4 ClipPosition, Vector2 Shade);
+    private readonly record struct Vertex(Vector4 ClipPosition, Vector3 Color);
 
     private const string Shader = """
         struct Vertex {
             float4 position : SV_Position;
-            float shade : COLOR;
+            float3 color : COLOR;
         };
-        Vertex VS(float4 position : POSITION, float2 shade : COLOR) {
+        Vertex VS(float4 position : POSITION, float3 color : COLOR) {
             Vertex result;
             result.position = position;
-            result.shade = shade.x;
+            result.color = color;
             return result;
         }
         float4 PS(Vertex input) : SV_Target {
-            return float4(input.shade * float3(0.48, 0.72, 1.0), 1.0);
+            return float4(input.color, 1.0);
+        }
+        float4 PSDepth(Vertex input) : SV_Target {
+            uint bits = asuint(input.position.z);
+            return float4(bits & 255, (bits >> 8) & 255,
+                          (bits >> 16) & 255, bits >> 24) / 255.0;
         }
         """;
 
-    private static readonly Lazy<(ShaderBytecode Vertex, ShaderBytecode Pixel)> Shaders =
-        new(() => (Compile("VS", "vs_5_0"), Compile("PS", "ps_5_0")));
+    private static readonly Lazy<(ShaderBytecode Vertex, ShaderBytecode Pixel, ShaderBytecode Depth)> Shaders =
+        new(() => (Compile("VS", "vs_5_0"), Compile("PS", "ps_5_0"), Compile("PSDepth", "ps_5_0")));
 
     [DllImport("d3dcompiler_47.dll", ExactSpelling = true)]
     private static extern int D3DCompile(byte* source, nuint length, nint sourceName,
@@ -56,7 +61,7 @@ public static unsafe class AovProbe {
     }
 
     [UnmanagedCallersOnly(EntryPoint="dxsharp_probe_abi",CallConvs=new[] { typeof(CallConvCdecl) })]
-    public static int Abi()=>1;
+    public static int Abi()=>2;
 
     [UnmanagedCallersOnly(EntryPoint="dxsharp_probe_rgba",CallConvs=new[] { typeof(CallConvCdecl) })]
     public static int Render(uint width,uint height,byte* output,nuint capacity,int warp) =>
@@ -68,9 +73,22 @@ public static unsafe class AovProbe {
         if (vertices == null || vertexCount <= 0 || vertexCount % 3 != 0) return -1;
         return RenderFrame(width, height, output, capacity, warp, new ReadOnlySpan<Vertex>(vertices, vertexCount));
     }
+    [UnmanagedCallersOnly(EntryPoint="dxsharp_render_viewport", CallConvs=new[] { typeof(CallConvCdecl) })]
+    public static int RenderViewport(uint width, uint height, byte* output, nuint capacity,
+        int warp, float* vertices, int vertexCount) {
+        if (vertexCount < 0 || vertexCount % 3 != 0 || (vertexCount > 0 && vertices == null)) return -1;
+        return RenderFrame(width, height, output, capacity, warp, new ReadOnlySpan<Vertex>(vertices, vertexCount),
+            transparentBackground: true);
+    }
+    [UnmanagedCallersOnly(EntryPoint="dxsharp_render_depth", CallConvs=new[] { typeof(CallConvCdecl) })]
+    public static int RenderDepth(uint width, uint height, byte* output, nuint capacity,
+        int warp, float* vertices, int vertexCount) {
+        if (vertices == null || vertexCount <= 0 || vertexCount % 3 != 0) return -1;
+        return RenderFrame(width, height, output, capacity, warp, new ReadOnlySpan<Vertex>(vertices, vertexCount), depthOutput: true);
+    }
 
     private static int RenderFrame(uint width, uint height, byte* output, nuint capacity, int warp,
-        ReadOnlySpan<Vertex> vertices) {
+        ReadOnlySpan<Vertex> vertices, bool depthOutput=false, bool transparentBackground=false) {
         if (output == null || width == 0 || height == 0 || width > 8192 || height > 8192 ||
             (ulong)width * height > 16 * 1024 * 1024 || capacity < (nuint)width * height * 4) return -1;
         try {
@@ -92,16 +110,18 @@ public static unsafe class AovProbe {
             using var depth = vertices.IsEmpty ? null : device.CreateDepthTarget(width, height);
             using var root = vertices.IsEmpty ? null : device.CreateRootSignature(0);
             using var pipeline = root is null ? null : device.CreateGraphicsPipeline(root,
-                Shaders.Value.Vertex, Shaders.Value.Pixel,
-                [new("POSITION", VertexFormat.Float4, 0), new("COLOR", VertexFormat.Float2, 16)],
+                Shaders.Value.Vertex, depthOutput ? Shaders.Value.Depth : Shaders.Value.Pixel,
+                [new("POSITION", VertexFormat.Float4, 0), new("COLOR", VertexFormat.Float3, 16)],
                 depthEnabled: true);
             var indices = new uint[vertices.Length];
             for (uint i = 0; i < indices.Length; i++) indices[i] = i;
             using var mesh = vertices.IsEmpty ? null : device.CreateMesh(commands, vertices, indices);
-            if (depth is null) {
-                commands.Clear(target, 0, 1, 0, 1);
-            } else {
-                commands.Clear(target, 0.04f, 0.06f, 0.09f, 1.0f);
+            // RGBA8 stores the little-endian IEEE float bytes for the depth readback.
+            if (depthOutput) commands.Clear(target, 0, 0, 128f/255, 63f/255);
+            else if (transparentBackground) commands.Clear(target, 0, 0, 0, 0);
+            else if (depth is null) commands.Clear(target, 0, 1, 0, 1);
+            else commands.Clear(target, 0.04f, 0.06f, 0.09f, 1.0f);
+            if (depth is not null) {
                 commands.ClearDepthStencil(depth, DepthStencilClear.Depth, 1, 0);
                 commands.SetViewport(width, height);
                 commands.SetRenderTarget(target, depth);

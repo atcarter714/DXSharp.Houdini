@@ -52,6 +52,21 @@ def _usd_stage(path):
         raise ValueError("Enter a cooked Solaris LOP path, e.g. /stage/OUT")
     return node.stage()
 
+def _usd_mesh_streams(mesh, time):
+    from pxr import UsdGeom
+    primvars = UsdGeom.PrimvarsAPI(mesh.GetPrim())
+    for name, source in (("Cd", "displayColor"), ("uv", "st"), ("N", "normals")):
+        attr = primvars.FindPrimvarWithInheritance(source)
+        if attr:
+            values, interpolation = attr.ComputeFlattened(time), str(attr.GetInterpolation())
+        elif name == "N":
+            values = mesh.GetNormalsAttr().Get(time)
+            interpolation = str(mesh.GetNormalsInterpolation())
+        else:
+            continue
+        if values is not None and len(values):
+            yield name, values, interpolation
+
 def _preview_stage(path):
     from pxr import Gf, Usd, UsdGeom
     node = hou.node(path)
@@ -64,7 +79,9 @@ def _preview_stage(path):
     cache = UsdGeom.XformCache(time)
     z_up = UsdGeom.GetStageUpAxis(stage) == UsdGeom.Tokens.z
     positions, triangles, edges = [], [], set()
+    attributes = dict(colors=[], normals=[], uv=[])
     mesh_count = 0
+    source_points = 0
     for prim in stage.Traverse():
         mesh = UsdGeom.Mesh(prim)
         if not mesh or mesh.ComputeVisibility(time) == UsdGeom.Tokens.invisible:
@@ -74,30 +91,60 @@ def _preview_stage(path):
         indices = mesh.GetFaceVertexIndicesAttr().Get(time)
         if not points or not counts or not indices:
             continue
-        if len(positions) + len(points) > 100000 or len(triangles) + 3 * len(indices) > 600000:
+        source_points += len(points)
+        if source_points > 100000 or len(triangles) + 3 * len(indices) > 600000:
             raise ValueError("The composed stage exceeds the interactive preview limit.")
         if sum(counts) != len(indices) or any(i < 0 or i >= len(points) for i in indices):
             raise ValueError(f"Invalid topology on {prim.GetPath()}")
-        base = len(positions)
         matrix = cache.GetLocalToWorldTransform(prim)
+        normal_matrix = matrix.GetInverse().GetTranspose()
+        transformed = []
         for point in points:
             x, y, z = matrix.Transform(Gf.Vec3d(*point))
-            positions.append((x, z, -y) if z_up else (x, y, z))
+            transformed.append((x, z, -y) if z_up else (x, y, z))
+        streams = {name: (values, interpolation) for name, values, interpolation in _usd_mesh_streams(mesh, time)
+            if len(values) == {"constant": 1, "uniform": len(counts), "vertex": len(points),
+                "varying": len(points), "faceVarying": len(indices)}.get(interpolation)
+            and len(values[0]) == (2 if name == "uv" else 3)}
+        vertices = {}
+        def component(name, face_index, corner, point, fallback):
+            if name not in streams:
+                return fallback
+            values, interpolation = streams[name]
+            index = {"constant": 0, "uniform": face_index, "vertex": point,
+                "varying": point, "faceVarying": corner}[interpolation]
+            return tuple(values[index])
         offset = 0
         left_handed = mesh.GetOrientationAttr().Get(time) == UsdGeom.Tokens.leftHanded
         holes = set(mesh.GetHoleIndicesAttr().Get(time) or ())
         for face_index, count in enumerate(counts):
-            face = [base + indices[i] for i in range(offset, offset + count)]
+            start = offset
             offset += count
             if count < 3 or face_index in holes:
                 continue
-            if left_handed:
-                face.reverse()
+            face = []
+            for corner in (reversed(range(start, offset)) if left_handed else range(start, offset)):
+                point = indices[corner]
+                color = component("Cd", face_index, corner, point, (.52, .72, .79))
+                normal = component("N", face_index, corner, point, (0, 0, 0))
+                uv = component("uv", face_index, corner, point, (0, 0))
+                key = (point, color, normal, uv)
+                if key not in vertices:
+                    if len(positions) >= 400000:
+                        raise ValueError("The composed stage exceeds the interactive vertex limit.")
+                    vertices[key] = len(positions)
+                    positions.append(transformed[point])
+                    attributes["colors"].append(color)
+                    x, y, z = normal_matrix.TransformDir(Gf.Vec3d(*normal))
+                    attributes["normals"].append((x, z, -y) if z_up else (x, y, z))
+                    attributes["uv"].append(uv)
+                face.append(vertices[key])
             edges.update(tuple(sorted((a, b))) for a, b in zip(face, face[1:] + face[:1]))
             for i in range(1, count - 1):
                 triangles.extend((face[0], face[i], face[i + 1]))
         mesh_count += 1
-    return dict(source=node.path(), positions=positions, triangles=triangles, edges=sorted(edges), meshes=mesh_count)
+    return dict(source=node.path(), positions=positions, triangles=triangles, edges=sorted(edges),
+        meshes=mesh_count, **attributes)
 
 def _usd_value(value):
     from pxr import Sdf
@@ -218,22 +265,11 @@ def _compile_usd_mesh(path,prim_path):
     corner_order = [i + j for i in range(0, len(corners), 3) for j in (0, 2, 1)] if left_handed else None
     domains={"constant":"Detail","uniform":"Primitive","vertex":"Point","varying":"Point","faceVarying":"Vertex"}
     attrs=[]
-    pv=UsdGeom.PrimvarsAPI(prim)
-    for name,source in (("Cd","displayColor"),("uv","st"),("N","normals")):
-        a=pv.GetPrimvar(source)
-        if a:
-            values=a.ComputeFlattened(time)
-            interpolation=str(a.GetInterpolation())
-        elif name=="N":
-            values=mesh.GetNormalsAttr().Get(time)
-            interpolation=str(mesh.GetNormalsInterpolation())
-        else:
-            continue
-        if values is not None and len(values):
-            if corner_order is not None and interpolation == "faceVarying" and len(values) == len(corners):
-                values = [values[i] for i in corner_order]
-            attrs.append(dict(name=name,domain=domains[interpolation],components=len(values[0]),
-                values=[float(x) for row in values for x in row]))
+    for name, values, interpolation in _usd_mesh_streams(mesh, time):
+        if corner_order is not None and interpolation == "faceVarying" and len(values) == len(corners):
+            values = [values[i] for i in corner_order]
+        attrs.append(dict(name=name,domain=domains[interpolation],components=len(values[0]),
+            values=[float(x) for row in values for x in row]))
     binding=UsdShade.MaterialBindingAPI(prim)
     mat,_=binding.ComputeBoundMaterial()
     materials=[str(mat.GetPath()) if mat else ""]*len(faces)
@@ -450,20 +486,24 @@ class StudioBridge:
                       "translation": list(camera.translation()), "viewport": viewport.name(),
                       "perspective": camera.isPerspective(), "resolution": viewport.resolutionInPixels()}
             source = hou.node(request.get("path") or "/")
+            current = viewer.pwd()
+            to_camera = None
             if isinstance(source, hou.SopNode):
                 # HOM matrices use row vectors. Compose SOP local -> camera -> viewport pixels.
                 obj = source.parent()
                 while obj is not None and not isinstance(obj, hou.ObjNode):
                     obj = obj.parent()
-                current = viewer.pwd()
-                to_camera = None
                 if obj is not None and current == obj:
                     to_camera = (viewport.cameraToModelTransform() * viewport.modelToGeometryTransform()).inverted()
-                elif obj is not None and current.path() == "/obj":
+                elif obj is not None and (current.path() == "/obj" or current.path().startswith("/stage")):
                     to_camera = obj.worldTransform() * viewport.cameraToModelTransform().inverted()
-                if to_camera is not None:
-                    to_pixels = viewport.ndcToCameraTransform().inverted() * viewport.viewportToNDCTransform().inverted()
-                    result.update({"toCamera": to_camera.asTuple(), "toPixels": to_pixels.asTuple()})
+            elif source is not None and source.path().startswith("/stage/") and (
+                    current.path() == "/obj" or current.path().startswith("/stage")):
+                # The stage preview has already baked mesh transforms into Y-up world space.
+                to_camera = viewport.cameraToModelTransform().inverted()
+            if to_camera is not None:
+                to_pixels = viewport.ndcToCameraTransform().inverted() * viewport.viewportToNDCTransform().inverted()
+                result.update({"toCamera": to_camera.asTuple(), "toPixels": to_pixels.asTuple()})
             return result
         if action in ("create", "import"):
             if action == "import":
@@ -621,15 +661,34 @@ class StudioBridge:
             packed = geo.pointFloatAttribValues('P')
             positions = [list(packed[i:i+3]) for i in range(0, len(packed), 3)]
             indices = {p.number(): i for i, p in enumerate(points)}
-            def point_stream(name, sizes):
-                attrib = geo.findPointAttrib(name)
-                if attrib is None or attrib.dataType() != hou.attribData.Float or attrib.size() not in sizes:
-                    return []
-                values = geo.pointFloatAttribValues(name)
-                return [list(values[i:i+attrib.size()]) for i in range(0, len(values), attrib.size())]
-            colors = point_stream("Cd", (3, 4))
-            normals = point_stream("N", (3,))
-            uvs = point_stream("uv", (2, 3))
+            colors, normals, uvs = [], [], []
+            streams = []
+            for name, sizes, output, fallback in (
+                    ("Cd", (3, 4), colors, (.35, .58, .68)),
+                    ("N", (3,), normals, (0., 0., 0.)),
+                    ("uv", (2, 3), uvs, (0., 0.))):
+                # Resolve from the most specific supported owner, as in the DXAM compiler.
+                for owner, finder in (("vertex", geo.findVertexAttrib), ("point", geo.findPointAttrib),
+                                      ("primitive", geo.findPrimAttrib), ("detail", geo.findGlobalAttrib)):
+                    attrib = finder(name)
+                    if attrib is not None and attrib.dataType() == hou.attribData.Float and attrib.size() in sizes:
+                        if owner in ("vertex", "primitive"):
+                            output[:] = [fallback] * len(points)
+                        elif owner == "detail":
+                            output[:] = [geo.attribValue(attrib)] * len(points)
+                        else:
+                            values = geo.pointFloatAttribValues(name)
+                            size = attrib.size()
+                            output[:] = [values[i:i + size] for i in range(0, len(values), size)]
+                        streams.append((owner, attrib, output))
+                        break
+            split_corners = any(owner in ("vertex", "primitive") for owner, _, _ in streams)
+            def sample_vertex(prim, vertex, point):
+                return tuple(tuple((vertex if owner == "vertex" else prim if owner == "primitive"
+                                    else point if owner == "point" else geo).attribValue(attrib))
+                             for owner, attrib, _ in streams)
+
+            corner_indices = {}
             edges = set()
             polygons = 0
             triangles = []
@@ -639,7 +698,10 @@ class StudioBridge:
                 if not isinstance(prim, hou.Polygon):
                     if prim.type() == hou.primType.Sphere:
                         matrix = hou.Matrix3(prim.intrinsicValue("transform"))
-                        origin = prim.vertices()[0].point().position()
+                        vertex = prim.vertices()[0]
+                        point = vertex.point()
+                        origin = point.position()
+                        values = sample_vertex(prim, vertex, point)
                         base = len(positions)
                         rows, cols = 16, 32
                         for y in range(rows + 1):
@@ -648,8 +710,8 @@ class StudioBridge:
                                 theta = 2 * math.pi * x / cols
                                 v = hou.Vector3(math.sin(phi)*math.cos(theta), math.cos(phi), math.sin(phi)*math.sin(theta))
                                 positions.append(list(v * matrix + origin))
-                                if colors:
-                                    colors.append(colors[indices[prim.vertices()[0].point().number()]])
+                                for (_, _, output), value in zip(streams, values):
+                                    output.append(value)
                                 i = base + y * cols + x
                                 edges.add((i, base + y * cols + (x+1) % cols))
                                 if y:
@@ -657,13 +719,28 @@ class StudioBridge:
                                     j = base + y * cols + (x+1) % cols
                                     triangles.extend((i-cols, j-cols, i, i, j-cols, j))
                         spheres += 1
-                        if len(positions) > 100000 or len(edges) > 200000:
+                        if len(positions) > 400000 or len(edges) > 200000:
                             raise ValueError("Preview limit exceeded")
                     else:
                         unsupported += 1
                     continue
                 polygons += 1
-                corners = [indices[v.point().number()] for v in prim.vertices()]
+                corners = []
+                for vertex in prim.vertices():
+                    point = vertex.point()
+                    index = indices[point.number()]
+                    if split_corners:
+                        values = sample_vertex(prim, vertex, point)
+                        key = (index, values)
+                        if key not in corner_indices:
+                            corner_indices[key] = len(positions)
+                            positions.append(positions[index])
+                            for (_, _, output), value in zip(streams, values):
+                                output.append(value)
+                        index = corner_indices[key]
+                    corners.append(index)
+                if len(positions) > 400000:
+                    raise ValueError("Preview limit: 400,000 vertices after attribute seam expansion")
                 if prim.isClosed() and len(corners) >= 3:
                     for j in range(1, len(corners)-1):
                         triangles.extend((corners[0], corners[j], corners[j+1]))
