@@ -4,6 +4,8 @@ using CommunityToolkit.Mvvm.Input;
 
 namespace DXSharp.Houdini.Studio;
 
+public enum BridgeConnectionState { Disconnected, Connecting, Connected }
+
 public sealed partial class HoudiniLauncherViewModel : ObservableObject {
     public sealed record Installation(string Label, string Executable);
 
@@ -12,11 +14,20 @@ public sealed partial class HoudiniLauncherViewModel : ObservableObject {
     public IReadOnlyList<Installation> Installations { get; } = FindInstallations();
     private Installation? _selectedInstallation;
     [ObservableProperty] public partial string ProcessStatus { get; set; }
-    [ObservableProperty] public partial string ConnectionStatus { get; set; }
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ConnectionStatus), nameof(IsConnected), nameof(IsConnecting))]
+    public partial BridgeConnectionState ConnectionState { get; set; }
+
+    public string ConnectionStatus => ConnectionState switch {
+        BridgeConnectionState.Connected => "Connected",
+        BridgeConnectionState.Connecting => "Connecting…",
+        _ => "Disconnected"
+    };
+    public bool IsConnected => ConnectionState == BridgeConnectionState.Connected;
+    public bool IsConnecting => ConnectionState == BridgeConnectionState.Connecting;
 
     public HoudiniLauncherViewModel() {
         ProcessStatus = "Houdini closed";
-        ConnectionStatus = "Disconnected";
     }
 
     public void Refresh(bool connected) {
@@ -24,7 +35,6 @@ public sealed partial class HoudiniLauncherViewModel : ObservableObject {
         try {
             bool open = processes.Any(p => p.ProcessName is "houdini" or "houdinifx" or "houdinicore" or "hindie" or "happrentice");
             ProcessStatus = open || connected ? "Houdini open" : "Houdini closed";
-            ConnectionStatus = connected ? "Bridge connected" : "Disconnected";
         } finally {
             foreach (var process in processes) process.Dispose();
         }

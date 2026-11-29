@@ -1,24 +1,42 @@
 <ResourceDictionary
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
-    <SolidColorBrush x:Key="StudioCanvasBrush" Color="#101319" />
-    <SolidColorBrush x:Key="StudioSurfaceBrush" Color="#1A2029" />
-    <SolidColorBrush x:Key="StudioEdgeBrush" Color="#343F4E" />
+    <SolidColorBrush x:Key="StudioCanvasBrush" Color="#0F1823" />
+    <SolidColorBrush x:Key="StudioSurfaceBrush" Color="#172331" />
+    <SolidColorBrush x:Key="StudioEdgeBrush" Color="#2D4055" />
     <SolidColorBrush x:Key="StudioTextBrush" Color="#EEF2F7" />
     <SolidColorBrush x:Key="StudioMutedBrush" Color="#B1BDCB" />
-    <SolidColorBrush x:Key="StudioAccentBrush" Color="#80D8CD" />
+    <SolidColorBrush x:Key="StudioAccentBrush" Color="#79BFFF" />
     <SolidColorBrush x:Key="StudioErrorBrush" Color="#FFAFA3" />
+    <LinearGradientBrush x:Key="StudioConnectBrush" StartPoint="0,0" EndPoint="0,1">
+        <GradientStop Color="#1679DC" Offset="0" />
+        <GradientStop Color="#0954A6" Offset="1" />
+    </LinearGradientBrush>
+    <LinearGradientBrush x:Key="StudioDisconnectBrush" StartPoint="0,0" EndPoint="0,1">
+        <GradientStop Color="#CB3D42" Offset="0" />
+        <GradientStop Color="#A4242E" Offset="1" />
+    </LinearGradientBrush>
 
     <Style x:Key="StudioPanelStyle" TargetType="Border">
         <Setter Property="Background" Value="{StaticResource StudioSurfaceBrush}" />
         <Setter Property="BorderBrush" Value="{StaticResource StudioEdgeBrush}" />
-        <Setter Property="BorderThickness" Value="1" />
-        <Setter Property="CornerRadius" Value="10" />
+        <Setter Property="BorderThickness" Value="0.5" />
+        <Setter Property="CornerRadius" Value="12" />
         <Setter Property="Padding" Value="12" />
     </Style>
     <Style x:Key="StudioActionStyle" TargetType="Button">
         <Setter Property="MinHeight" Value="32" />
         <Setter Property="Padding" Value="10,5" />
+        <Setter Property="CornerRadius" Value="6" />
+    </Style>
+    <Style x:Key="StudioPrimaryButtonStyle" TargetType="Button" BasedOn="{StaticResource StudioActionStyle}">
+        <Setter Property="Background" Value="#225C9F" />
+        <Setter Property="Foreground" Value="White" />
+    </Style>
+    <Style x:Key="StudioToolbarIconStyle" TargetType="Button">
+        <Setter Property="Width" Value="32" />
+        <Setter Property="Height" Value="32" />
+        <Setter Property="Padding" Value="0" />
         <Setter Property="CornerRadius" Value="6" />
     </Style>
     <Style x:Key="StudioTitleStyle" TargetType="TextBlock">

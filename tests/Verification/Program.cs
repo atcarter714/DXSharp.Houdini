@@ -42,9 +42,11 @@ Check(compiled.Vertices.Length==5&&compiled.Ranges.Length==2,"Corner seam / mate
 Check(compiled.Vertices.All(v=>v.Color==new Vector4(.2f,.4f,.6f,1)),"Detail color.");
 string blob=Path.Combine(Path.GetTempPath(),Guid.NewGuid()+".dxam");
 try {
+    File.WriteAllBytes(blob, []);
+    Check(!MeshBlob.TryRead(blob,out _,out var emptyError) && emptyError!.Contains("empty"),"Actionable handling for a zero-byte export.");
     MeshBlob.Write(blob,compiled);
-    var restored=MeshBlob.Read(blob);
-    Check(restored.Vertices.SequenceEqual(compiled.Vertices)&&restored.Indices.SequenceEqual(compiled.Indices)&&restored.Ranges.SequenceEqual(compiled.Ranges),"Binary round trip.");
+    Check(MeshBlob.TryRead(blob,out var restored,out _),"Read a supported DXAM.");
+    Check(restored!.Vertices.SequenceEqual(compiled.Vertices)&&restored.Indices.SequenceEqual(compiled.Indices)&&restored.Ranges.SequenceEqual(compiled.Ranges),"Binary round trip.");
     using(var stream=File.OpenWrite(blob)){stream.Position=32;stream.WriteByte(123);}
     Throws<InvalidDataException>(()=>MeshBlob.Read(blob));
 } finally {File.Delete(blob);}
@@ -84,6 +86,28 @@ try {
     Throws<InvalidDataException>(()=>TexturePayload.ReadCop(raw));
 } finally {File.Delete(raw);File.Delete(raw+".json");}
 Console.WriteLine("PASS: strict geometry, attribute precedence and texture payload verification.");
+
+var buffer = RuntimeBufferBake.Pack(AttributeDomain.Point, 2, [
+    new("Cd", AttributeDomain.Point, 3, new float[] {1, 0, 0, 0, 1, 0}),
+    new("id", AttributeDomain.Point, 1, new int[] {4, 16_777_217})
+]);
+Check(buffer.Stride == 20 && buffer.Fields[1].Offset == 16 &&
+      BitConverter.ToSingle(buffer.Bytes, 12) == 1 && BitConverter.ToInt32(buffer.Bytes, 36) == 16_777_217 &&
+      buffer.Fields[1].Format == "R32_SINT",
+      "Custom record order and canonical alpha.");
+Check(RuntimeBufferBake.Pack(compiled, ["uv", "P"]).Stride == 20, "Custom DXAM layout.");
+int invoked = 0;
+var runner = new WorkflowRunner([
+    new("source", null, typeof(int), (_, _, _) => Task.FromResult<object>(++invoked)),
+    new("double", typeof(int), typeof(int), (value, _, _) => Task.FromResult<object>((int)value! * 2)),
+    new("wrong-type", typeof(string), typeof(int), (_, _, _) => Task.FromResult<object>(0))
+]);
+var steps = new WorkflowDocument(1, [new("source", ""), new("double", "")]);
+Check((int)(await runner.RunAsync(steps, null, CancellationToken.None))! == 2, "Managed node execution.");
+Throws<InvalidDataException>(() => runner.RunAsync(
+    steps with { Steps=[new("source", ""), new("wrong-type", "")] }, null, CancellationToken.None).GetAwaiter().GetResult());
+Check(invoked == 1, "A bad connection fails before the first node executes.");
+Console.WriteLine("PASS: workflow type validation, managed nodes and runtime buffer layout.");
 
 Check(HoudiniInstallation.NormalizeFileVersion(new(22,0,0,508))==new Version(22,0,508,0), "SideFX PE metadata normalization");
 Check(HoudiniInstallation.NormalizeFileVersion(new(22,0,514,2))==new Version(22,0,514,2), "Preserve canonical patch");

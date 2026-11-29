@@ -6,7 +6,7 @@
             <RowDefinition Height="Auto" />
             <RowDefinition Height="*" />
         </Grid.RowDefinitions>
-        <StackPanel Orientation="Horizontal" Spacing="10" Padding="12,8">
+        <StackPanel x:Name="NetworkToolbar" Orientation="Horizontal" Spacing="10" Padding="12,8">
             <Button x:Name="ParentButton" Content="Up" Style="{StaticResource StudioActionStyle}"
                     Click="OnParentClicked" AutomationProperties.Name="Go to parent network" />
             <TextBlock x:Name="NetworkPath" Style="{StaticResource StudioPathStyle}"

@@ -43,13 +43,34 @@ public static class MeshBlob {
         } finally {File.Delete(temp);}
     }
     public static CompiledMesh Read(string path) {
+        var result = ReadCore(path);
+        return result.Mesh ?? throw new InvalidDataException(result.Error);
+    }
+
+    public static bool TryRead(string path, [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out CompiledMesh? mesh, out string? error) {
+        try {
+            (mesh, error) = ReadCore(path);
+            return mesh is not null;
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or JsonException or InvalidDataException) {
+            mesh = null;
+            error = exception.Message;
+            return false;
+        }
+    }
+
+    private static (CompiledMesh? Mesh, string? Error) ReadCore(string path) {
         using var stream=File.OpenRead(path);
         using var r=new BinaryReader(stream,System.Text.Encoding.UTF8,true);
-        if(stream.Length<64||r.ReadUInt32()!=Magic||r.ReadInt32()!=Version||r.ReadInt32()!=Stride)
-            throw new InvalidDataException("Unsupported DXAM header.");
+        if (stream.Length == 0) return (null, "This DXAM file is empty. Compile the source mesh again to regenerate it.");
+        if (stream.Length < 4 || r.ReadUInt32() != Magic) return (null, "This file does not have a DXAM signature.");
+        if (stream.Length < 64) return (null, "This DXAM file is truncated. Compile the source mesh again.");
+        int version = r.ReadInt32();
+        if (version != Version) return (null, $"DXAM version {version} is unsupported. This build reads version {Version}.");
+        if (r.ReadInt32() != Stride) return (null, $"DXAM version {Version} requires a {Stride}-byte vertex stride.");
         int nv=r.ReadInt32(),ni=r.ReadInt32(),nm=r.ReadInt32();
         if(r.ReadInt64()!=0||nv<0||nv>MaxVertices||ni<0||ni>MaxIndices||ni%3!=0||nm<0||nm>MaxMetadata||
-            stream.Length!=32L+nv*(long)Stride+ni*4L+nm+32)throw new InvalidDataException("Invalid DXAM length.");
+            stream.Length!=32L+nv*(long)Stride+ni*4L+nm+32) return (null, "The DXAM payload length does not match its header.");
         var vertices=new RenderVertex[nv];var indices=new uint[ni];var metadata=new byte[nm];
         stream.ReadExactly(MemoryMarshal.AsBytes(vertices.AsSpan()));stream.ReadExactly(MemoryMarshal.AsBytes(indices.AsSpan()));stream.ReadExactly(metadata);
         byte[] expected=r.ReadBytes(32);
@@ -57,8 +78,8 @@ public static class MeshBlob {
         using var hash=IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         var buffer=new byte[64*1024];long remaining=stream.Length-32;
         while(remaining>0){int n=(int)Math.Min(buffer.Length,remaining);stream.ReadExactly(buffer.AsSpan(0,n));hash.AppendData(buffer,0,n);remaining-=n;}
-        if(!CryptographicOperations.FixedTimeEquals(expected,hash.GetHashAndReset()))throw new InvalidDataException("DXAM checksum mismatch.");
+        if(!CryptographicOperations.FixedTimeEquals(expected,hash.GetHashAndReset())) return (null, "DXAM checksum mismatch.");
         var result=new CompiledMesh(vertices,indices,JsonSerializer.Deserialize<DrawRange[]>(metadata)??throw new InvalidDataException("Missing ranges."));
-        Validate(result);return result;
+        Validate(result);return (result, null);
     }
 }

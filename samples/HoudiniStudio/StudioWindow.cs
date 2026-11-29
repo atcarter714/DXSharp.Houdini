@@ -17,7 +17,13 @@ internal sealed partial class StudioWindow : Window {
     private sealed record SessionEntry(string Directory, int Pid, string Version, string Scene) {
         public override string ToString() => $"Houdini {Version} · PID {Pid} · {System.IO.Path.GetFileName(Scene)}";
     }
-    private readonly ComboBox _sessions = new() { PlaceholderText = "Discover Houdini sessions", MinWidth = 220 };
+    private readonly ListView _sessions = new() { SelectionMode=ListViewSelectionMode.Single, IsItemClickEnabled=true, MaxHeight=235 };
+    private readonly BridgeConnectionButton _connectionButton = new();
+    private CancellationTokenSource? _attachAttempt;
+    private bool _connectionActionPending;
+    private readonly TextBlock _connectionFeedback = new() { TextWrapping=TextWrapping.Wrap };
+    private readonly TextBlock _sessionDetails = new() { TextWrapping=TextWrapping.Wrap };
+    private const int SettingsPageIndex = 5;
     private readonly PreviewRasterizer _raster = new();
     private readonly D3D12Viewport _nativeView=new() { IsHitTestVisible=false, Visibility=Visibility.Collapsed };
     private readonly ComboBox _backend=new() { ItemsSource=new[]{"Direct3D 12","CPU reference"},SelectedIndex=0 };
@@ -87,7 +93,8 @@ internal sealed partial class StudioWindow : Window {
     private readonly ComboBox _contextPicker = new() { HorizontalAlignment=HorizontalAlignment.Stretch };
     private readonly TextBlock _context = new() { Text="/obj", TextWrapping=TextWrapping.Wrap };
     private readonly TextBlock _selectionTitle = new() { Text="Node inspector" };
-    private readonly TextBlock _selectionPath = new();
+    private readonly TextBlock _selectionSummary = new() { Text="Select a node to inspect its parameters.", TextWrapping=TextWrapping.Wrap };
+    private readonly TextBlock _selectionPath = new() { Text="Select a node to inspect its inputs and parameters." };
     private readonly StackPanel _inputLinks = new() { Spacing=4 };
     private readonly StackPanel _attributeRows = new() { Spacing=8 };
     private readonly TextBlock _attributeStatus = new() { Text="Select a SOP to inspect its attributes." };
@@ -188,6 +195,7 @@ internal sealed partial class StudioWindow : Window {
     private Vector3[] _points = [];
     private (int A, int B)[] _edges = [];
     private string? Selected => _nodes.SelectedNode?.Content is SceneEntry { IsSop:true } n?n.Path:null;
+    private string? SelectedCop => _nodes.SelectedNode?.Content is SceneEntry { Category:"Cop" } node ? node.Path : null;
     private string? SelectedStage => _nodes.SelectedNode?.Content is SceneEntry node &&
         node.Path.StartsWith("/stage/", StringComparison.Ordinal) &&
         (node.Category == "Lop" || node.Inputs is { Length: > 0 }) ? node.Path : null;
@@ -202,22 +210,29 @@ internal sealed partial class StudioWindow : Window {
         var selected = _nodes.SelectedNode?.Content as SceneEntry;
         _selectionTitle.Text = selected is null ? "Node inspector" : $"{selected} · {selected.Type}";
         _selectionPath.Text = selected?.Path ?? "Select a node to see its network and inputs.";
+        _selectionSummary.Text = selected is null ? "" :
+            $"{selected.Category} · {selected.Inputs?.Length ?? 0} connected inputs · " +
+            $"{_sceneEntries.Values.Count(node => node.Inputs?.Contains(selected.Path, StringComparer.Ordinal) == true)} downstream nodes";
         _inputLinks.Children.Clear();
         if (selected is { Inputs.Length: > 0 }) {
             _inputLinks.Children.Add(StudioText("Upstream inputs"));
-            foreach (string input in selected.Inputs)
-                _inputLinks.Children.Add(Button(input, () => NavigateToAsync(input)));
+            foreach (string input in selected.Inputs) {
+                var link = Button(input, () => NavigateToAsync(input));
+                link.Content = new TextBlock { Text=input, TextWrapping=TextWrapping.Wrap };
+                _inputLinks.Children.Add(link);
+            }
         }
         if (selected is { Category: "Lop" }) {
             _inputLinks.Children.Add(Button("Inspect Solaris stage", async () => {
                 _lopPath.Text = selected.Path;
-                _workspace.SelectedIndex = 1;
+                _workspaceState.SelectedPage = 1;
                 await InspectStageAsync(saveReport:false);
             }));
         } else if (selected is { Category: "Cop" }) {
+            _inputLinks.Children.Add(Button("View composition", () => ShowCompositionAsync(selected.Path)));
             _inputLinks.Children.Add(Button("Use in COP export", () => {
                 _copPath.Text = selected.Path;
-                _workspace.SelectedIndex = 1;
+                _workspaceState.SelectedPage = 1;
                 return Task.CompletedTask;
             }));
         }
@@ -235,7 +250,7 @@ internal sealed partial class StudioWindow : Window {
             .ToArray();
         _networkView.Show(network, network != ContextRoot, nodes, (_nodes.SelectedNode?.Content as SceneEntry)?.Path);
     }
-    private readonly TabView _workspace = new() { IsAddTabButtonVisible=false, TabWidthMode=TabViewWidthMode.SizeToContent };
+    private readonly ToggleButton _networkToggle = new() { Content="Network" };
     private async Task NavigateToAsync(string path) {
         int context = Array.FindIndex(Contexts, item => path == item.Root || path.StartsWith(item.Root + "/", StringComparison.Ordinal));
         if (context < 0 || !_sceneEntries.ContainsKey(path))
@@ -252,7 +267,7 @@ internal sealed partial class StudioWindow : Window {
             .FirstOrDefault(node => node != null && _sceneEntries.ContainsKey(node));
         if (path is null)
             throw new InvalidOperationException("Select a node in a supported Houdini context, then try again.");
-        _workspace.SelectedIndex = 0;
+        _workspaceState.SelectedPage = 0;
         await NavigateToAsync(path);
     }
 
@@ -262,6 +277,14 @@ internal sealed partial class StudioWindow : Window {
         _attributeStatus.Text = Selected is null ? "Geometry attributes are available on SOP nodes." : "Read the cooked attributes on this SOP.";
         _viewportHint.Visibility = Selected is null ? Visibility.Visible : Visibility.Collapsed;
         UpdateContext();
+        if (SelectedCop is string cop && _networkToggle.IsChecked != true) {
+            ClearPreview();
+            _parameters.Children.Clear();
+            _parameters.Children.Add(StudioText("Change the output index or recook in Composition."));
+            await ShowCompositionAsync(cop);
+            return;
+        }
+        _compositionToggle.IsChecked = false;
         if (Selected != null) {
             await InspectAsync();
         } else {
@@ -304,6 +327,7 @@ internal sealed partial class StudioWindow : Window {
 
     public StudioWindow() {
         Title = "DXSharp Houdini Studio";
+        AppWindow.SetIcon(System.IO.Path.Combine(AppContext.BaseDirectory, "Assets", "DXSharp.ico"));
         var root = new Grid { Padding = new Thickness(12), RowSpacing = 0, ColumnSpacing = 8 };
         root.RowDefinitions.Add(new() { Height = new GridLength(1, GridUnitType.Star) });
         root.ColumnDefinitions.Add(_explorerColumn);
@@ -314,45 +338,107 @@ internal sealed partial class StudioWindow : Window {
         _shading.ItemsSource = new[] { "Wireframe", "Shaded", "Shaded + edges" };
         _shading.SelectedIndex=1;
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(_shading,"Viewport shading");
-        var header = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-        var brand = StudioText("DXSharp Studio", "StudioTitleStyle");
-        brand.Foreground = StudioResource<Brush>("StudioAccentBrush");
-        brand.VerticalAlignment = VerticalAlignment.Center;
-        header.Children.Add(brand);
+        var header = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment=VerticalAlignment.Center };
         _launcher.ViewModel.PickSceneAsync = () => OpenAssetAsync(".hip", ".hiplc", ".hipnc");
         _launcher.ViewModel.ReportError = message => _status.Text = message;
         header.Children.Add(_launcher);
-        header.Children.Add(_sessions);
-        header.Children.Add(Button("Discover", DiscoverAsync));
-        var settingsPanel=new StackPanel { Spacing=10, Width=330 };
-        settingsPanel.Children.Add(new TextBlock { Text="Connection & preview", FontSize=18 });
-        settingsPanel.Children.Add(_directory);
-        settingsPanel.Children.Add(new TextBlock { Text="Preview quality" });
-        settingsPanel.Children.Add(_quality);
-        settingsPanel.Children.Add(new TextBlock {Text="Rendering backend"});settingsPanel.Children.Add(_backend);
-        settingsPanel.Children.Add(new TextBlock {Text="Preview shading"});settingsPanel.Children.Add(_gpuMode);
-        foreach(var entry in new[]{("Exposure (EV)",_exposure),("Roughness",_roughness),("Metallic",_metallic)}) {
-            settingsPanel.Children.Add(new TextBlock{Text=entry.Item1});settingsPanel.Children.Add(entry.Item2);
-            entry.Item2.ValueChanged+=(_,_)=>Draw();
-        }
+        var discover = Button("Discover", async () => {
+            await DiscoverAsync();
+            _launcher.ShowSessions();
+        });
+        SetToolbarIcon(discover, "\uE721", "Discover Houdini sessions");
+        header.Children.Add(discover);
+        _connectionButton.Click += async (_, _) => await ToggleConnectionAsync();
+        header.Children.Add(_connectionButton);
+
+        var sessionPanel = new StackPanel { Spacing=8, Width=320 };
+        var sessionHeader = new Grid();
+        var refreshSessions = Button("Discover sessions", DiscoverAsync);
+        SetToolbarIcon(refreshSessions, "\uE72C", "Refresh Houdini sessions");
+        refreshSessions.HorizontalAlignment = HorizontalAlignment.Right;
+        var sessionTitle = StudioText("Houdini sessions", "StudioTitleStyle");
+        sessionTitle.VerticalAlignment = VerticalAlignment.Center;
+        sessionHeader.Children.Add(sessionTitle);
+        sessionHeader.Children.Add(refreshSessions);
+        sessionPanel.Children.Add(sessionHeader);
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(_sessions, "Houdini sessions");
+        sessionPanel.Children.Add(_sessions);
+        _connectionFeedback.Style = StudioResource<Style>("StudioCaptionStyle");
+        sessionPanel.Children.Add(_connectionFeedback);
+        var sessionActions = new StackPanel { Orientation=Orientation.Horizontal, Spacing=8 };
+        var launchHoudini = new Button { Content="Launch Houdini", Command=_launcher.ViewModel.LaunchCommand };
+        sessionActions.Children.Add(launchHoudini);
+        var sessionsFlyout = new Flyout { Content=sessionPanel, Placement=FlyoutPlacementMode.BottomEdgeAlignedLeft };
+        _sessions.ItemClick += (_, args) => {
+            _sessions.SelectedItem = args.ClickedItem;
+            sessionsFlyout.Hide();
+        };
+        launchHoudini.Click += (_, _) => sessionsFlyout.Hide();
+        sessionActions.Children.Add(Button("Connection settings", () => {
+            sessionsFlyout.Hide();
+            _workspaceState.SelectedPage = SettingsPageIndex;
+            return Task.CompletedTask;
+        }));
+        sessionPanel.Children.Add(sessionActions);
+        _launcher.SetSessionFlyout(sessionsFlyout);
+        _quality.Header = "CPU preview resolution";
+        _backend.Header = "Preferred preview renderer";
+        _directory.Header = "Bridge session directory";
+        _exposure.Header = "Exposure (EV)";
+        _roughness.Header = "Roughness";
+        _metallic.Header = "Metallic";
+        foreach (var slider in new[] { _exposure, _roughness, _metallic })
+            slider.ValueChanged += (_, _) => Draw();
         _backend.SelectionChanged+=(_,_)=>Draw();_gpuMode.SelectionChanged+=(_,_)=>Draw();
         _quality.SelectionChanged+=(_,_)=>Draw();
         _sessions.SelectionChanged += (_, _) => {
-            if (_sessions.SelectedItem is SessionEntry session) _directory.Text = session.Directory;
+            if (SelectedSession is SessionEntry selected) _directory.Text = selected.Directory;
+            UpdateConnectionControls();
         };
-        header.Children.Add(Button("Connect", ConnectAsync));
-        header.Children.Add(Button("Refresh nodes", RefreshAsync));
-        header.Children.Add(Button("Find Houdini selection", FindHoudiniSelectionAsync));
-        var headerScroll=new ScrollViewer { Content=header, Padding=new Thickness(12,8,12,4), HorizontalScrollMode=ScrollMode.Auto, HorizontalScrollBarVisibility=ScrollBarVisibility.Auto, VerticalScrollMode=ScrollMode.Disabled };
+        _directory.TextChanged += (_, _) => UpdateConnectionControls();
+        var syncSelection = Button("Sync selection", async () => {
+            _workspaceState.IsExplorerVisible = true;
+            await RefreshAsync();
+            await FindHoudiniSelectionAsync();
+        });
+        SetToolbarIcon(syncSelection, "\uE895", "Sync Houdini selection");
+        header.Children.Add(syncSelection);
+        _filter.PlaceholderText = "Search scene nodes";
+        _filter.Width = 208;
+        header.Children.Add(_filter);
+        var gear = Button("Settings", () => {
+            _workspaceState.SelectedPage = SettingsPageIndex;
+            return Task.CompletedTask;
+        });
+        SetToolbarIcon(gear, "\uE713", "Settings");
+        gear.VerticalAlignment = VerticalAlignment.Center;
+        foreach (var element in header.Children.OfType<FrameworkElement>()) element.VerticalAlignment = VerticalAlignment.Center;
+        var headerScroll=new ScrollViewer { Content=header, Padding=new Thickness(8,4,8,4), HorizontalScrollMode=ScrollMode.Auto, HorizontalScrollBarVisibility=ScrollBarVisibility.Auto, VerticalScrollMode=ScrollMode.Disabled };
+        var commandStrip = new Grid();
+        commandStrip.ColumnDefinitions.Add(new() { Width=new GridLength(1,GridUnitType.Star) });
+        commandStrip.ColumnDefinitions.Add(new() { Width=GridLength.Auto });
+        commandStrip.Children.Add(headerScroll);
+        gear.Margin = new Thickness(0,4,8,4);
+        Grid.SetColumn(gear,1);
+        commandStrip.Children.Add(gear);
         _controls.Children.Add(StudioText("Scene explorer","StudioTitleStyle"));
         _contextPicker.ItemsSource = Contexts.Select(item => item.Label).ToArray();
         _contextPicker.SelectedIndex = 0;
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(_contextPicker,"Houdini context");
         _controls.Children.Add(_contextPicker);
+        var graphContext = new ComboBox { ItemsSource=_contextPicker.ItemsSource, SelectedIndex=0 };
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(graphContext, "Network context");
+        _networkView.SetContextPicker(graphContext);
+        graphContext.SelectionChanged += (_, _) => {
+            if (graphContext.SelectedIndex >= 0) _contextPicker.SelectedIndex = graphContext.SelectedIndex;
+        };
         _context.Style=StudioResource<Style>("StudioPathStyle");
         _controls.Children.Add(_context);
-        _controls.Children.Add(_filter);
         _filter.TextChanged += async (_, _) => {
+            if (_filter.Text.Length > 0) {
+                _workspaceState.SelectedPage = 0;
+                _workspaceState.IsExplorerVisible = true;
+            }
             var previous = _nodes.SelectedNode;
             FilterNodes();
             if (previous != null && _nodes.SelectedNode == null)
@@ -381,11 +467,7 @@ internal sealed partial class StudioWindow : Window {
         left.Children.Add(_controls);
         Grid.SetRow(_nodes, 1); left.Children.Add(_nodes);
         ScrollViewer.SetVerticalScrollBarVisibility(_nodes, ScrollBarVisibility.Visible);
-        var leftTabs = new Pivot();
-        leftTabs.Items.Add(new PivotItem { Header="Scene", Content=left });
-        leftTabs.Items.Add(new PivotItem { Header="Library", Content=new ScrollViewer {
-            Content=library, VerticalScrollBarVisibility=ScrollBarVisibility.Visible } });
-        var leftPanel = StudioPanel(leftTabs);
+        var leftPanel = StudioPanel(left);
         root.Children.Add(leftPanel);
         var center = new Grid { RowSpacing = 8, VerticalAlignment=VerticalAlignment.Stretch };
         center.RowDefinitions.Add(new() { Height = GridLength.Auto });
@@ -400,6 +482,8 @@ internal sealed partial class StudioWindow : Window {
         viewportHost.Children.Add(_viewport);
         viewportHost.Children.Add(_viewportHint);
         viewportHost.Children.Add(_networkView);
+        BuildComposition();
+        viewportHost.Children.Add(_composition);
         _networkView.NodeInvoked += async path => await RunAsync(() => NavigateToAsync(path));
         _networkView.ParentInvoked += async () => await RunAsync(async () => {
             string network = Network ?? ContextRoot;
@@ -415,25 +499,32 @@ internal sealed partial class StudioWindow : Window {
         Grid.SetRow(viewportHost,1); center.Children.Add(viewportHost);
         var camera = new StackPanel { Spacing = 4 };
         var tools = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-        var showNetwork = new ToggleButton { Content="Network" };
-        showNetwork.Checked += (_, _) => {
-            _networkView.Visibility = Visibility.Visible;
-            _nativeView.IsSuspended = true;
-            _viewport.Visibility = Visibility.Collapsed;
+        var geometryToolsBar = new StackPanel { Orientation=Orientation.Horizontal, Spacing=8 };
+        var showNetwork = _networkToggle;
+        void UpdateCenterView() {
+            bool network = showNetwork.IsChecked == true;
+            bool composition = _compositionToggle.IsChecked == true;
+            _networkView.Visibility = network ? Visibility.Visible : Visibility.Collapsed;
+            _composition.Visibility = composition ? Visibility.Visible : Visibility.Collapsed;
+            _viewport.Visibility = network || composition ? Visibility.Collapsed : Visibility.Visible;
+            geometryToolsBar.Visibility = _viewport.Visibility;
+            camera.Visibility = _viewport.Visibility;
             _viewportHint.Visibility = Visibility.Collapsed;
-            UpdateNetworkView();
-        };
-        showNetwork.Unchecked += (_, _) => {
-            _networkView.Visibility = Visibility.Collapsed;
-            _viewport.Visibility = Visibility.Visible;
-            Draw();
-        };
+            _nativeView.IsSuspended = !_sceneVisible || network || composition || _nativeView.Visibility != Visibility.Visible;
+            if (network) UpdateNetworkView();
+            else if (!composition) Draw();
+        }
+        showNetwork.Checked += (_, _) => { _compositionToggle.IsChecked = false; UpdateCenterView(); };
+        showNetwork.Unchecked += (_, _) => UpdateCenterView();
+        _compositionToggle.Checked += (_, _) => { showNetwork.IsChecked = false; UpdateCenterView(); };
+        _compositionToggle.Unchecked += (_, _) => UpdateCenterView();
         tools.Children.Add(showNetwork);
-        tools.Children.Add(_shading);
+        tools.Children.Add(_compositionToggle);
+        geometryToolsBar.Children.Add(_shading);
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(_gpuMode, "Preview shading");
         _shading.SelectionChanged += (_, _) => Draw();
-        tools.Children.Add(Button("◎ Frame", () => { DetachView(); _panX = _panY = 0; _zoom.Value = 1; Draw(); return Task.CompletedTask; }));
-        tools.Children.Add(Button("Refresh preview", () => SelectedStage is null ? RecookAsync() : ReadStagePreviewAsync()));
-        tools.Children.Add(Button("⇄ Match view", MatchViewAsync));
+        geometryToolsBar.Children.Add(Button("◎ Frame", () => { DetachView(); _panX = _panY = 0; _zoom.Value = 1; Draw(); return Task.CompletedTask; }));
+        geometryToolsBar.Children.Add(Button("⇄ Match view", MatchViewAsync));
         var gridToggle = new ToggleButton { Content = "Ground grid" };
         gridToggle.SetBinding(ToggleButton.IsCheckedProperty, new Microsoft.UI.Xaml.Data.Binding {
             Source = _workspaceState,
@@ -444,7 +535,16 @@ internal sealed partial class StudioWindow : Window {
             if (args.PropertyName == nameof(StudioWorkspaceViewModel.ShowGroundGrid)) Draw();
         };
         ToolTipService.SetToolTip(gridToggle, "Show the world XZ grid in the CPU preview.");
-        tools.Children.Add(gridToggle);
+        var viewportOptions = new StackPanel { Spacing=8, MinWidth=172 };
+        viewportOptions.Children.Add(StudioText("Attribute display", "StudioControlTitleStyle"));
+        viewportOptions.Children.Add(_gpuMode);
+        viewportOptions.Children.Add(gridToggle);
+        viewportOptions.Children.Add(Button("Refresh preview", () => SelectedStage is null ? RecookAsync() : ReadStagePreviewAsync()));
+        var moreView = new Button { Content=new FontIcon { Glyph="\uE712", FontSize=16 },
+            Style=StudioResource<Style>("StudioActionStyle"), Flyout=new Flyout { Content=viewportOptions } };
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(moreView, "Viewport options");
+        geometryToolsBar.Children.Add(moreView);
+        tools.Children.Add(geometryToolsBar);
         center.Children.Add(new ScrollViewer { Content=tools, HorizontalScrollMode=ScrollMode.Auto, HorizontalScrollBarVisibility=ScrollBarVisibility.Auto, VerticalScrollMode=ScrollMode.Disabled });
         var sync = new StackPanel { Orientation=Orientation.Horizontal, Spacing=10 };
         sync.Children.Add(_live); sync.Children.Add(_followView); sync.Children.Add(_renderTime); sync.Children.Add(_viewStatus);
@@ -464,104 +564,139 @@ internal sealed partial class StudioWindow : Window {
         parmTools.Children.Add(Button("Refresh", InspectAsync));
         parmTools.Children.Add(Button("Sync edits", FlushEditsAsync));
         parmTools.Children.Add(Button("Discard", async()=>{if(Selected is string path){foreach(var key in _pending.Keys.Where(k=>k.Path==path).ToArray())_pending.Remove(key);await InspectAsync();}}));
-        inspector.Children.Add(parmTools);
+        inspector.Children.Add(new ScrollViewer { Content=parmTools, HorizontalScrollMode=ScrollMode.Auto,
+            HorizontalScrollBarVisibility=ScrollBarVisibility.Auto, VerticalScrollMode=ScrollMode.Disabled });
         inspector.Children.Add(_autoApply);
         inspector.Children.Add(_parameters);
-        var tabs = new Pivot();
-        tabs.Items.Add(new PivotItem { Header = "Parameters" });
+        var tabs = new SelectorBar();
+        var parametersTab = new SelectorBarItem { Text = "Parameters" };
+        var attributesTab = new SelectorBarItem { Text = "Attributes" };
+        tabs.Items.Add(parametersTab);
+        tabs.Items.Add(attributesTab);
+        tabs.SelectedItem = parametersTab;
         var attrs = new StackPanel { Spacing = 8, Padding = new Thickness(8) };
         attrs.Children.Add(Button("Read attributes", ReadAttributesAsync));
         _attributeStatus.Style=StudioResource<Style>("StudioCaptionStyle");
         attrs.Children.Add(_attributeStatus);
         attrs.Children.Add(_attributeRows);
-        tabs.Items.Add(new PivotItem { Header = "Attributes" });
-        var right = new Grid { RowSpacing=6 };
-        right.RowDefinitions.Add(new() { Height=GridLength.Auto });
-        right.RowDefinitions.Add(new() { Height=GridLength.Auto });
-        right.RowDefinitions.Add(new() { Height=new GridLength(1,GridUnitType.Star) });
+        var right = new StackPanel { Spacing=8 };
         _selectionTitle.Style=StudioResource<Style>("StudioTitleStyle");
         _selectionPath.Style=StudioResource<Style>("StudioPathStyle");
         var summary = new StackPanel { Spacing=4 };
-        summary.Children.Add(_selectionTitle); summary.Children.Add(_selectionPath); summary.Children.Add(_inputLinks);
-        right.Children.Add(new ScrollViewer { Content=summary, MaxHeight=150 });
-        Grid.SetRow(tabs,1); right.Children.Add(tabs);
-        var scroll = new ScrollView { Content=inspector, VerticalScrollBarVisibility=ScrollingScrollBarVisibility.Visible,
+        _selectionSummary.Style=StudioResource<Style>("StudioCaptionStyle");
+        summary.Children.Add(_selectionTitle); summary.Children.Add(_selectionPath); summary.Children.Add(_selectionSummary); summary.Children.Add(_inputLinks);
+        right.Children.Add(summary);
+        right.Children.Add(tabs);
+        var inspectorBody = new ContentControl { Content=inspector, HorizontalContentAlignment=HorizontalAlignment.Stretch };
+        right.Children.Add(inspectorBody);
+        var scroll = new ScrollView { Content=right, VerticalScrollBarVisibility=ScrollingScrollBarVisibility.Visible,
             VerticalScrollMode=ScrollingScrollMode.Enabled, HorizontalScrollMode=ScrollingScrollMode.Disabled };
         var immediateScroll = new ScrollingScrollOptions(ScrollingAnimationMode.Disabled, ScrollingSnapPointsMode.Ignore);
         tabs.SelectionChanged += (_, _) => {
-            scroll.Content = tabs.SelectedIndex == 1 ? attrs : inspector;
-            scroll.ScrollTo(0,0,immediateScroll);
+            inspectorBody.Content = tabs.SelectedItem == attributesTab ? attrs : inspector;
         };
-        Grid.SetRow(scroll,2);
-        right.Children.Add(scroll);
-        var rightPanel = StudioPanel(right);
+        var rightPanel = StudioPanel(scroll);
         Grid.SetColumn(rightPanel, 4); root.Children.Add(rightPanel);
         void ResizePanels() {
-            double available = Math.Max(200, root.ActualWidth - 280);
-            double left = Math.Min(_workspaceState.ExplorerWidth, available * .48);
+            double available = Math.Max(180, root.ActualWidth - 300);
+            double left = _workspaceState.IsExplorerVisible ? Math.Min(_workspaceState.ExplorerWidth, available * .42) : 0;
             double rightWidth = Math.Min(_workspaceState.InspectorWidth, available - left);
             _explorerColumn.Width = new GridLength(left);
             _inspectorColumn.Width = new GridLength(rightWidth);
+            leftPanel.Visibility = _workspaceState.IsExplorerVisible ? Visibility.Visible : Visibility.Collapsed;
+            root.ColumnDefinitions[1].Width = new GridLength(_workspaceState.IsExplorerVisible ? 8 : 0);
         }
         var explorerSplitter = StudioSplitter.Create("Resize explorer", delta => {
             _workspaceState.ExplorerWidth = Math.Clamp(_explorerColumn.Width.Value + delta, 170, 600);
             ResizePanels();
         });
+        explorerSplitter.Visibility = Visibility.Collapsed;
         var inspectorSplitter = StudioSplitter.Create("Resize inspector", delta => {
             _workspaceState.InspectorWidth = Math.Clamp(_inspectorColumn.Width.Value - delta, 180, 720);
             ResizePanels();
         });
         Grid.SetColumn(explorerSplitter, 1); root.Children.Add(explorerSplitter);
         Grid.SetColumn(inspectorSplitter, 3); root.Children.Add(inspectorSplitter);
-        var projectPanel=new StackPanel { Spacing=8, Padding=new Thickness(16) };
-        projectPanel.Children.Add(StudioText("Geometry files","StudioTitleStyle"));
-        projectPanel.Children.Add(new ScrollViewer { Content=io, HorizontalScrollMode=ScrollMode.Auto, HorizontalScrollBarVisibility=ScrollBarVisibility.Auto, VerticalScrollMode=ScrollMode.Disabled });
-        projectPanel.Children.Add(Button("Refresh project", ReadProjectAsync));
+        var projectPanel = new StackPanel { Spacing=8, Padding=new Thickness(12), MaxWidth=1320, HorizontalAlignment=HorizontalAlignment.Left };
+        projectPanel.Children.Add(StudioText("Project", "StudioTitleStyle"));
+        var geometryTools = new StackPanel { Spacing=8 };
+        geometryTools.Children.Add(StudioText("Geometry files","StudioControlTitleStyle"));
+        geometryTools.Children.Add(Button("Open DXAM…", LoadCompiledAsync));
+        geometryTools.Children.Add(new ScrollViewer { Content=io, HorizontalScrollMode=ScrollMode.Auto, HorizontalScrollBarVisibility=ScrollBarVisibility.Auto, VerticalScrollMode=ScrollMode.Disabled });
+        projectPanel.Children.Add(StudioPanel(geometryTools));
         projectPanel.Children.Add(BuildPipelinePanel());
-        projectPanel.Children.Add(_project);
-        var projectTab=new TabViewItem { Header="Project", IsClosable=false, Content=new ScrollViewer { Content=projectPanel } };
-        settingsPanel.Width=420;
-        settingsPanel.Children.Add(Button("Save settings",()=>{SavePreferences(); _status.Text="Settings saved: "+SettingsFile; return Task.CompletedTask;}));
-        settingsPanel.Children.Add(new TextBlock { Text=SettingsFile, TextWrapping=TextWrapping.Wrap });
-        settingsPanel.Children.Add(new TextBlock { Text="Inspector width, shading, preview quality, live edit and camera follow preferences persist on close.", TextWrapping=TextWrapping.Wrap });
-        var settingsPage=new ScrollViewer { Content=settingsPanel, Padding=new Thickness(16) };
-        var gear = new ToggleButton {
-            Style=StudioResource<Style>("StudioIconButtonStyle"),
-            Content=new FontIcon { Glyph="\uE713", FontSize=17 },
-            VerticalAlignment=VerticalAlignment.Center, Margin=new Thickness(0,4,12,0)
-        };
-        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(gear,"Settings");
-        ToolTipService.SetToolTip(gear,"Settings");
-        // Keep the tab strip in an Auto row and the active workspace in a
-        // finite Star row. TabView's content presenter must not measure our
-        // entire editor at its minimum desired height.
-        var shell=new Grid { Background=StudioResource<Brush>("StudioCanvasBrush"), RequestedTheme=ElementTheme.Dark,
+        var diagnostics = new StackPanel { Spacing=8 };
+        diagnostics.Children.Add(StudioText("Houdini session", "StudioTitleStyle"));
+        diagnostics.Children.Add(_sessionDetails);
+        diagnostics.Children.Add(Button("Refresh session details", ReadProjectAsync));
+        diagnostics.Children.Add(new Expander { Header="Bridge diagnostics", Content=_project });
+        var sessionPage = new ScrollViewer { Content=StudioPanel(diagnostics), Padding=new Thickness(12) };
+        var projectPage = new ScrollViewer { Content=projectPanel };
+        var libraryCard = StudioPanel(library);
+        libraryCard.MaxWidth = 760;
+        libraryCard.HorizontalAlignment = HorizontalAlignment.Left;
+        var libraryPage = new ScrollViewer { Content=libraryCard, Padding=new Thickness(12) };
+        var workflowPage = new WorkflowDesigner(new WorkflowViewModel(
+            StudioWorkflowNodes.Create((request, token) =>
+                    (_bridge ?? throw new InvalidOperationException("Connect to Houdini first.")).RequestAsync(request, token),
+                Environment.GetCommandLineArgs().Contains("--warp")),
+            () => OpenAssetAsync(".dxworkflow"), () => SaveAssetAsync("DXSharp workflow", ".dxworkflow", "workflow")));
+        var viewportSettings = new StackPanel { Spacing=10 };
+        viewportSettings.Children.Add(StudioText("Viewport", "StudioControlTitleStyle"));
+        viewportSettings.Children.Add(_backend);
+        viewportSettings.Children.Add(_quality);
+        viewportSettings.Children.Add(StudioText("Shading and camera controls are in the Scene workspace.", "StudioCaptionStyle"));
+        var connectionSettings = new StackPanel { Spacing=10 };
+        connectionSettings.Children.Add(StudioText("Connection", "StudioControlTitleStyle"));
+        connectionSettings.Children.Add(StudioText("For a manual connection, enter the bridge session directory and use the plug button in the toolbar.", "StudioCaptionStyle"));
+        connectionSettings.Children.Add(_directory);
+        var settingsPanel = new StackPanel { Spacing=10, MaxWidth=720, HorizontalAlignment=HorizontalAlignment.Stretch };
+        settingsPanel.Children.Add(StudioText("Settings", "StudioTitleStyle"));
+        settingsPanel.Children.Add(StudioPanel(viewportSettings));
+        settingsPanel.Children.Add(StudioPanel(connectionSettings));
+        settingsPanel.Children.Add(Button("Save preferences", () => { SavePreferences(); _status.Text = "Preferences saved."; return Task.CompletedTask; }));
+        var settingsPage=new ScrollViewer { Content=settingsPanel, Padding=new Thickness(12) };
+        var shell=new Grid { RequestedTheme=ElementTheme.Dark,
             HorizontalAlignment=HorizontalAlignment.Stretch, VerticalAlignment=VerticalAlignment.Stretch };
         shell.RowDefinitions.Add(new() { Height=GridLength.Auto });
         shell.RowDefinitions.Add(new() { Height=GridLength.Auto });
         shell.RowDefinitions.Add(new() { Height=new GridLength(1,GridUnitType.Star) });
         shell.RowDefinitions.Add(new() { Height=GridLength.Auto });
-        var commandBar = new Grid { ColumnSpacing=8 };
-        commandBar.ColumnDefinitions.Add(new() { Width=new GridLength(1,GridUnitType.Star) });
-        commandBar.ColumnDefinitions.Add(new() { Width=GridLength.Auto });
-        commandBar.Children.Add(headerScroll);
-        Grid.SetColumn(gear,1); commandBar.Children.Add(gear);
-        shell.Children.Add(commandBar);
-        var workspace=_workspace;
-        var sceneTab=new TabViewItem { Header="Scene", IsClosable=false };
-        var projectPage=(FrameworkElement)projectTab.Content!;
-        projectTab.Content=null;
-        workspace.TabItems.Add(sceneTab);
-        workspace.TabItems.Add(projectTab);
-        Grid.SetRow(workspace,1); shell.Children.Add(workspace);
-        var pageHost=new Grid { HorizontalAlignment=HorizontalAlignment.Stretch, VerticalAlignment=VerticalAlignment.Stretch };
-        Grid.SetRow(pageHost,2);
-        shell.Children.Add(pageHost);
+        SystemBackdrop = new Microsoft.UI.Xaml.Media.MicaBackdrop();
+        ExtendsContentIntoTitleBar = true;
+        var titleBar = new Grid { Height = 34, Background = new SolidColorBrush(Colors.Transparent) };
+        var title = StudioText("DXSharp Houdini Studio", "StudioControlTitleStyle");
+        title.Margin = new Thickness(38,0,0,0);
+        titleBar.Children.Add(new Image { Width=20, Height=20, Margin=new Thickness(12,0,0,0),
+            HorizontalAlignment=HorizontalAlignment.Left, Source=new Microsoft.UI.Xaml.Media.Imaging.BitmapImage(new Uri("ms-appx:///Assets/DXSharp.png")) });
+        title.VerticalAlignment = VerticalAlignment.Center;
+        titleBar.Children.Add(title);
+        shell.Children.Add(titleBar);
+        SetTitleBar(titleBar);
+        var commandBar = StudioPanel(commandStrip);
+        commandBar.Margin = new Thickness(8,0,8,6);
+        commandBar.Padding = new Thickness(0);
+        Grid.SetRow(commandBar,1); shell.Children.Add(commandBar);
+        var pageHost=new Grid { Background=StudioResource<Brush>("StudioCanvasBrush"),
+            HorizontalAlignment=HorizontalAlignment.Stretch, VerticalAlignment=VerticalAlignment.Stretch };
+        var navigation = new NavigationView { PaneDisplayMode=NavigationViewPaneDisplayMode.LeftCompact,
+            OpenPaneLength=128, CompactPaneLength=48, IsPaneOpen=false, IsBackButtonVisible=NavigationViewBackButtonVisible.Collapsed,
+            AlwaysShowHeader=false, Content=pageHost };
+        var menu = new[] { ("Scene", "\uE7B8"), ("Project", "\uE8B7"), ("Library", "\uE8F1"), ("Workflow", "\uE9D9"), ("Sessions", "\uE8EF") }
+            .Select(item => new NavigationViewItem { Content=item.Item1, Icon=new FontIcon { Glyph=item.Item2 } }).ToArray();
+        foreach (var item in menu) navigation.MenuItems.Add(item);
+        Grid.SetRow(navigation,2); shell.Children.Add(navigation);
         _status.Style=StudioResource<Style>("StudioCaptionStyle");
-        _status.Margin=new Thickness(12,0,12,8);
         _status.IsTextSelectionEnabled=true;
-        Grid.SetRow(_status,3); shell.Children.Add(_status);
-        FrameworkElement[] pages=[root,projectPage,settingsPage];
+        var activityList = new ListView { ItemsSource=_workspaceState.RecentActivity, MaxHeight=156,
+            SelectionMode=ListViewSelectionMode.None };
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(activityList, "Recent Studio activity");
+        var strip = new Expander { Header=_status, Content=activityList, Margin=new Thickness(8,0,12,8),
+            HorizontalAlignment=HorizontalAlignment.Stretch, HorizontalContentAlignment=HorizontalAlignment.Stretch };
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(strip, "Studio activity");
+        _status.RegisterPropertyChangedCallback(TextBlock.TextProperty, (_, _) => _workspaceState.RecordActivity(_status.Text));
+        Grid.SetRow(strip,3); shell.Children.Add(strip);
+        FrameworkElement[] pages=[root,projectPage,libraryPage,workflowPage,sessionPage,settingsPage];
         foreach(var page in pages) {
             page.HorizontalAlignment=HorizontalAlignment.Stretch;
             page.VerticalAlignment=VerticalAlignment.Stretch;
@@ -569,20 +704,49 @@ internal sealed partial class StudioWindow : Window {
             pageHost.Children.Add(page);
         }
         void SelectWorkspace() {
-            int active = gear.IsChecked==true ? 2 : workspace.SelectedIndex;
+            int active = _workspaceState.SelectedPage;
+            navigation.SelectedItem = active == pages.Length - 1 ? navigation.SettingsItem : menu[active];
             _sceneVisible=active==0;
-            _nativeView.IsSuspended=!_sceneVisible||_nativeView.Visibility!=Visibility.Visible||showNetwork.IsChecked==true;
+            _nativeView.IsSuspended=!_sceneVisible||_nativeView.Visibility!=Visibility.Visible||
+                showNetwork.IsChecked==true||_compositionToggle.IsChecked==true;
             for(int i=0;i<pages.Length;i++)
                 pages[i].Visibility=i==active?Visibility.Visible:Visibility.Collapsed;
         }
-        workspace.SelectionChanged+=(_,_)=>{ gear.IsChecked=false; SelectWorkspace(); };
-        gear.Checked+=(_,_)=>SelectWorkspace();
-        gear.Unchecked+=(_,_)=>SelectWorkspace();
-        workspace.SelectedIndex=0;
+        navigation.SelectionChanged += (_, args) => {
+            int index = args.IsSettingsSelected ? pages.Length - 1
+                : args.SelectedItem is NavigationViewItem item ? Array.IndexOf(menu, item) : -1;
+            if (index >= 0) _workspaceState.SelectedPage = index;
+        };
+        _workspaceState.PropertyChanged += async (_, args) => {
+            if (args.PropertyName == nameof(StudioWorkspaceViewModel.IsExplorerVisible)) {
+                explorerSplitter.Visibility = _workspaceState.IsExplorerVisible ? Visibility.Visible : Visibility.Collapsed;
+                ResizePanels();
+            }
+            if (args.PropertyName != nameof(StudioWorkspaceViewModel.SelectedPage)) return;
+            SelectWorkspace();
+            if (_workspaceState.SelectedPage == 2 && _bridge is not null && _operatorList.Count == 0)
+                await RunAsync(LoadCatalogAsync);
+        };
+        var explorerToggle = new ToggleButton { Content="Explorer" };
+        explorerToggle.SetBinding(ToggleButton.IsCheckedProperty, new Microsoft.UI.Xaml.Data.Binding {
+            Source=_workspaceState, Path=new PropertyPath(nameof(StudioWorkspaceViewModel.IsExplorerVisible)),
+            Mode=Microsoft.UI.Xaml.Data.BindingMode.TwoWay });
+        tools.Children.Insert(0, explorerToggle);
+        var layout = new ComboBox { ItemsSource=new[] { "Explore", "Build", "Inspect", "Debug" }, SelectedIndex=0 };
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(layout, "Scene workspace layout");
+        layout.SelectionChanged += (_, _) => {
+            _workspaceState.IsExplorerVisible = layout.SelectedIndex != 0;
+            showNetwork.IsChecked = layout.SelectedIndex == 1;
+            _workspaceState.InspectorWidth = layout.SelectedIndex == 2 ? 420 : 290;
+            strip.IsExpanded = layout.SelectedIndex == 3;
+            ResizePanels();
+        };
+        tools.Children.Insert(0, layout);
         SelectWorkspace();
         Content=shell;
         root.SizeChanged += (_, _) => ResizePanels();
         _contextPicker.SelectionChanged += async (_, _) => {
+            graphContext.SelectedIndex = _contextPicker.SelectedIndex;
             _nodes.SelectedNode = null;
             FilterNodes();
             await InspectSelectionAsync();
@@ -632,6 +796,7 @@ internal sealed partial class StudioWindow : Window {
                 bool connected = _bridge?.IsAvailable == true;
                 if (!connected && !_busy) _bridge = null;
                 _launcher.ViewModel.Refresh(connected);
+                UpdateConnectionControls();
             }
             if (_bridge != null && !_busy && (_followView.IsChecked==true || (_live.IsOn && Selected!=null) || (_autoApply.IsChecked==true && _pending.Count>0)))
                 await RunAsync(async ()=>{
@@ -646,9 +811,10 @@ internal sealed partial class StudioWindow : Window {
         Closed += (_, _) => { SavePreferences(); _timer.Stop(); _lifetime.Cancel(); };
         LoadPreferences();
         _launcher.ViewModel.Refresh(false);
+        UpdateConnectionControls();
         root.Loaded += async (_, _) => {
             if(_started)return; _started=true;
-            await RunAsync(async()=>{await DiscoverAsync(); if(_sessions.Items.Count==1) await ConnectAsync();});
+            await RunAsync(DiscoverAsync);
         };
     }
 
@@ -657,7 +823,6 @@ internal sealed partial class StudioWindow : Window {
         string plain=label.TrimStart('＋','↓','↻','…','◎','⇄','✓',' ');
         string glyph=plain switch {
             "Discover" or "Load operator catalog" => "\uE721",
-            "Connect" => "\uE8A7",
             "Refresh" or "Sync edits" or "Refresh nodes" or "Cook" or "Read attributes" or "Read geometry / parameters" => "\uE72C",
             "Add operator" => "\uE710",
             "Install selected HDA" or "Install HDA file" or "Import BGEO" => "\uE8B5",
@@ -704,25 +869,109 @@ internal sealed partial class StudioWindow : Window {
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception or KeyNotFoundException) { }
         }
-        _sessions.ItemsSource = sessions.OrderBy(x => x.Pid).ToArray();
-        if (sessions.Count == 1) _sessions.SelectedIndex = 0;
+        string previousDirectory = _directory.Text;
+        _sessions.Items.Clear();
+        foreach (var session in sessions.OrderBy(item => item.Pid)) {
+            var row = new ListViewItem { Tag=session,
+                Content=SessionRow(session) };
+            Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(row, session.ToString());
+            _sessions.Items.Add(row);
+            if (session.Directory == previousDirectory || sessions.Count == 1) _sessions.SelectedItem = row;
+        }
+        if (_sessions.SelectedItem is null) _directory.Text = previousDirectory;
         _status.Text = sessions.Count == 0 ? "No active bridge. Connect from the DXSharp shelf in Houdini." : $"{sessions.Count} Houdini session(s) found.";
+        _connectionFeedback.Text = sessions.Count == 0 ? _status.Text : "Choose a session, then use the plug button in the toolbar.";
         return Task.CompletedTask;
+    }
+    private async Task ToggleConnectionAsync() {
+        if (_attachAttempt is { } attempt) {
+            attempt.Cancel();
+            return;
+        }
+        if (_connectionActionPending) return;
+        _connectionActionPending = true;
+        try {
+            await RunAsync(_bridge is null ? ConnectAsync : DisconnectAsync);
+        }
+        finally { _connectionActionPending = false; }
+    }
+    private async Task DisconnectAsync() {
+        if (_pending.Count != 0) throw new InvalidOperationException("Sync or discard pending edits before disconnecting.");
+        _bridge = null;
+        UpdateConnectionControls();
+        _compositionToggle.IsChecked = false;
+        _compositionPath = null;
+        _composedImage.Source = null;
+        DetachView();
+        _sceneEntries.Clear();
+        _allNodes = [];
+        _nodes.SelectedNode = null;
+        FilterNodes();
+        await InspectSelectionAsync();
+        _status.Text = _connectionFeedback.Text = "Disconnected from Houdini.";
     }
     private async Task ConnectAsync() {
         if (string.IsNullOrWhiteSpace(_directory.Text))
             throw new InvalidOperationException("Start the Houdini bridge, then Discover and select a session.");
-        _bridge = null;
+        if (_pending.Count != 0) throw new InvalidOperationException("Sync or discard pending edits before switching sessions.");
         var candidate = new BridgeClient(_directory.Text.Trim());
-        var result = await candidate.RequestAsync(new { action = "ping" }, _lifetime.Token);
-        _bridge = candidate;
-        _launcher.ViewModel.Refresh(true);
+        JsonElement result;
+        using var attempt = new CancellationTokenSource();
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        using var connectionToken = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token, deadline.Token, attempt.Token);
+        _attachAttempt = attempt;
+        UpdateConnectionControls();
+        _connectionFeedback.Text = "Waiting for the Houdini bridge…";
+        try {
+            result = await candidate.RequestAsync(new { action = "ping" }, connectionToken.Token);
+            _bridge = candidate;
+        }
+        catch (OperationCanceledException) when (connectionToken.IsCancellationRequested) {
+            _status.Text = _connectionFeedback.Text = deadline.IsCancellationRequested
+                ? "Houdini did not answer. Check for an open dialog or restart the DXSharp shelf bridge, then retry."
+                : "Connection canceled. You can retry or select another session.";
+            return;
+        }
+        catch (Exception error) { _status.Text = _connectionFeedback.Text = error.Message; return; }
+        finally { _attachAttempt = null; UpdateConnectionControls(); }
+        _connectionFeedback.Text = "Bridge connected.";
         _revision = -1;
         _previewPath = null; _pending.Clear(); _nodeId=-1; _scene=null; _syncedView=null; _syncedRotation=null;
         _status.Text = $"Connected: Houdini {result.GetProperty("version").GetString()} | {result.GetProperty("scene").GetString()}";
         await RefreshAsync();
         await ReadProjectAsync();
+        if (_workspaceState.SelectedPage == 2) await LoadCatalogAsync();
         Draw();
+    }
+    private void UpdateConnectionControls() {
+        var state = _attachAttempt is not null ? BridgeConnectionState.Connecting
+            : _bridge is not null ? BridgeConnectionState.Connected : BridgeConnectionState.Disconnected;
+        _launcher.ViewModel.ConnectionState = state;
+        _connectionButton.Update(state, canConnect: !string.IsNullOrWhiteSpace(_directory.Text));
+        _sessionDetails.Text = SelectedSession is SessionEntry session
+            ? $"Houdini {session.Version} · PID {session.Pid}\n{session.Scene}"
+            : "Discover Houdini sessions and select one in the Houdini Bridge menu.";
+    }
+    private static FontIcon ToolbarIcon(string glyph, string label) {
+        var icon = new FontIcon { Glyph=glyph, FontSize=16 };
+        ToolTipService.SetToolTip(icon,label);
+        return icon;
+    }
+    private static void SetToolbarIcon(Button button, string glyph, string label) {
+        button.Style = StudioResource<Style>("StudioToolbarIconStyle");
+        button.Content = ToolbarIcon(glyph,label);
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(button,label);
+        ToolTipService.SetToolTip(button,label);
+    }
+    private SessionEntry? SelectedSession => (_sessions.SelectedItem as ListViewItem)?.Tag as SessionEntry;
+    private static StackPanel SessionRow(SessionEntry session) {
+        var row = new StackPanel { Orientation=Orientation.Horizontal, Spacing=10, MinHeight=38 };
+        row.Children.Add(new Image { Source=new Microsoft.UI.Xaml.Media.Imaging.BitmapImage(new Uri("ms-appx:///Assets/Houdini.png")), Width=24, Height=24 });
+        var copy = new StackPanel { VerticalAlignment=VerticalAlignment.Center };
+        copy.Children.Add(StudioText($"Houdini {session.Version}", "StudioControlTitleStyle"));
+        copy.Children.Add(StudioText($"PID {session.Pid} · {System.IO.Path.GetFileName(session.Scene)}", "StudioCaptionStyle"));
+        row.Children.Add(copy);
+        return row;
     }
     private async Task RefreshAsync() {
         string? selected = _nodes.SelectedNode?.Content is SceneEntry entry?entry.Path:null;
@@ -734,6 +983,7 @@ internal sealed partial class StudioWindow : Window {
             _sceneEntries[sceneEntry.Path]=sceneEntry;
         }
         _allNodes = _sceneEntries.Keys.Order(StringComparer.Ordinal).ToArray();
+        _status.Text = $"Scene refreshed · {_sceneEntries.Values.Count(entry => entry.IsSop):N0} SOPs · {_sceneEntries.Count:N0} nodes";
         FilterNodes();
         SelectPath(selected);
     }
@@ -1038,14 +1288,15 @@ internal sealed partial class StudioWindow : Window {
         if(_syncedRotation!=rotation||_syncedView!=projected) { _syncedRotation=rotation; _syncedView=projected; Draw(); }
     }
     private void Draw() {
-        if (_networkView.Visibility == Visibility.Visible) return;
+        if (_networkView.Visibility == Visibility.Visible || _compositionToggle.IsChecked == true) return;
         if(_drawPending || _viewport.ActualWidth<=0 || _viewport.ActualHeight<=0) return;
         _drawPending=true;
         DispatcherQueue.TryEnqueue(()=>{
             _drawPending=false;
-            if(_viewport.ActualWidth<=0||_viewport.ActualHeight<=0)return;
+            if(_viewport.Visibility != Visibility.Visible || _viewport.ActualWidth<=0||_viewport.ActualHeight<=0)return;
             _viewportHint.Visibility = _points.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
             _viewportHint.Text = _bridge is null ? "Connect to Houdini to browse the scene."
+                : SelectedCop is not null ? "Open Composition to see the cooked image."
                 : SelectedStage is not null ? "This LOP has no visible polygon meshes to preview."
                 : Selected is null ? "Select a SOP to preview its geometry." : "The selected SOP has no preview geometry.";
             int limit=_drag!=null?640:_quality.SelectedIndex switch { 0=>640, 2=>1280, _=>960 };

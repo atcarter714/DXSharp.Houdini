@@ -1,6 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
+    <ApplicationIcon>Assets/DXSharp.ico</ApplicationIcon>
     <TargetFramework>net10.0-windows10.0.26100.0</TargetFramework>
     <TargetPlatformMinVersion>10.0.19041.0</TargetPlatformMinVersion>
     <!-- .NET 10 defaults may select the older .57 projection; WinUI 2.7 and DXSharp Preview 4 require CsWinRT 2.3.1. -->
@@ -19,6 +20,7 @@
     <ProjectReference Include="../../src/DXSharp.Houdini.Geometry/DXSharp.Houdini.Geometry.csproj" />
     <None Update="Shaders/Preview.hlsl" CopyToOutputDirectory="PreserveNewest" />
     <None Update="Assets/Houdini.png" CopyToOutputDirectory="PreserveNewest" />
+    <None Update="Assets/DXSharp*" CopyToOutputDirectory="PreserveNewest" />
     <ProjectReference Include="../../src/DXSharp.Houdini.Engine/DXSharp.Houdini.Engine.csproj" />
   </ItemGroup>
 </Project>

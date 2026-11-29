@@ -4,6 +4,8 @@ namespace DXSharp.Houdini.Studio;
 
 public sealed partial class HoudiniLauncher : UserControl {
     public HoudiniLauncherViewModel ViewModel { get; } = new();
+    internal void SetSessionFlyout(Flyout flyout) => BridgeMenu.Flyout = flyout;
+    internal void ShowSessions() => BridgeMenu.Flyout?.ShowAt(BridgeMenu);
 
     public HoudiniLauncher() {
         InitializeComponent();
@@ -18,6 +20,6 @@ public sealed partial class HoudiniLauncher : UserControl {
         }
         openWith.IsEnabled = openWith.Items.Count > 0;
         menu.Items.Add(openWith);
-        LaunchButton.ContextFlyout = menu;
+        BridgeMenu.ContextFlyout = menu;
     }
 }

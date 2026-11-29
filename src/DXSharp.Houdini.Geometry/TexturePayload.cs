@@ -11,14 +11,17 @@ public sealed record TexturePayload(int Width,int Height,TextureEncoding Encodin
     }
     public static TexturePayload ReadCop(string path,bool srgb=false) {
         using var doc=JsonDocument.Parse(File.ReadAllBytes(path+".json"));
-        var m=doc.RootElement;
+        return ReadCop(path,doc.RootElement,srgb);
+    }
+    public static TexturePayload ReadCop(string path,JsonElement m,bool srgb=false,int dimensionLimit=2048) {
         int w=m.GetProperty("width").GetInt32(),h=m.GetProperty("height").GetInt32();
-        if(w<=0||h<=0||w>2048||h>2048||m.GetProperty("format").GetString()!="R32G32B32A32_FLOAT"||
+        if(w<=0||h<=0||w>dimensionLimit||h>dimensionLimit||(long)w*h>16_777_216||
+            m.GetProperty("format").GetString()!="R32G32B32A32_FLOAT"||
             m.GetProperty("rowPitch").GetInt32()!=checked(w*16)||new FileInfo(path).Length!=checked((long)w*h*16))
             throw new InvalidDataException("Invalid or oversized RGBA32F preview.");
         byte[] bytes=File.ReadAllBytes(path);
         if(!Convert.ToHexString(SHA256.HashData(bytes)).Equals(m.GetProperty("sha256").GetString(),StringComparison.OrdinalIgnoreCase))
             throw new InvalidDataException("COP texture checksum mismatch.");
-        var result=new TexturePayload(w,h,TextureEncoding.Rgba32Float,bytes,srgb);result.Validate();return result;
+        return new TexturePayload(w,h,TextureEncoding.Rgba32Float,bytes,srgb);
     }
 }

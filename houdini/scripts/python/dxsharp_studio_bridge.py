@@ -2,6 +2,44 @@
 import json, os, pathlib, tempfile, uuid, math, shutil, atexit, hou
 from itertools import islice
 
+def _attribute_buffer(node, owner, names):
+    if not isinstance(node, hou.SopNode):
+        raise ValueError("Select a cooked SOP.")
+    if not isinstance(names, list) or not 1 <= len(names) <= 32 or any(not isinstance(n, str) or not n for n in names):
+        raise ValueError("Choose 1 to 32 attribute names.")
+    if len(set(names)) != len(names):
+        raise ValueError("Attribute names must be unique.")
+    geo = node.geometry()
+    domains = {
+        "Point": (geo.findPointAttrib, geo.pointFloatAttribValues, geo.pointIntAttribValues, "pointcount"),
+        "Vertex": (geo.findVertexAttrib, geo.vertexFloatAttribValues, geo.vertexIntAttribValues, "vertexcount"),
+        "Primitive": (geo.findPrimAttrib, geo.primFloatAttribValues, geo.primIntAttribValues, "primitivecount"),
+        "Detail": (geo.findGlobalAttrib, None, None, None),
+    }
+    if owner not in domains:
+        raise ValueError("Choose Point, Vertex, Primitive, or Detail ownership.")
+    find, floats, integers, count_intrinsic = domains[owner]
+    count = geo.intrinsicValue(count_intrinsic) if count_intrinsic else 1
+    attributes = []
+    total_components = 0
+    for name in names:
+        attr = find(name)
+        if attr is None or attr.dataType() not in (hou.attribData.Float, hou.attribData.Int) or attr.isArrayType() or not 1 <= attr.size() <= 4:
+            raise ValueError(f"Expected a {owner} numeric tuple with 1–4 components for '{name}'.")
+        integer = attr.dataType() == hou.attribData.Int
+        bulk_read = integers if integer else floats
+        total_components += attr.size()
+        if count * total_components > 1_000_000:
+            raise ValueError("Attribute export exceeds the interactive limit of one million source floats.")
+        if bulk_read is None:
+            value = geo.attribValue(attr)
+            values = list(value) if isinstance(value, (tuple, list)) else [value]
+        else:
+            values = list(bulk_read(name))
+        attributes.append(dict(name=name, domain=owner, components=attr.size(),
+            storage="int32" if integer else "float32", values=values))
+    return dict(count=count, attributes=attributes)
+
 # Scene extraction is read-only. The strict compile path never fans concave
 # polygons or silently drops unsupported primitives.
 def _compile_sop(node):
@@ -301,6 +339,7 @@ def _export_cop(path,output,file):
         if len(raw)!=w*h*16:
             raise ValueError("Unexpected COP byte count")
         metadata=dict(source=path,output=output,width=w,height=h,format="R32G32B32A32_FLOAT",
+            channels=layer.channelCount(),
             rowPitch=w*16,sha256=hashlib.sha256(raw).hexdigest(),colorSpace="unspecified",
             rowOrder="HOM native buffer order; verify orientation",pixelScale=list(layer.pixelScale()))
     temp=target.with_name(target.name+"."+uuid.uuid4().hex+".tmp")
@@ -373,6 +412,8 @@ class StudioBridge:
         action = request.get("action")
         if action == "compile_sop":
             return _compile_sop(hou.node(request["path"]))
+        if action == "attribute_buffer":
+            return _attribute_buffer(hou.node(request["path"]), request["owner"], request["names"])
         if action == "inspect_stage":
             return _inspect_stage(request["path"])
         if action == "preview_stage":

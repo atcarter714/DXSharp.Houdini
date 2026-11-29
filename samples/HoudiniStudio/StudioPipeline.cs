@@ -24,30 +24,40 @@ internal sealed partial class StudioWindow {
     private readonly ListView _stagePrims = new() { MaxHeight=240, SelectionMode=ListViewSelectionMode.Single };
     private static readonly JsonSerializerOptions ReportOptions=new(){WriteIndented=true,IncludeFields=true};
     private StackPanel BuildPipelinePanel() {
-        var panel=new StackPanel{Spacing=8,MaxWidth=900,HorizontalAlignment=HorizontalAlignment.Left};
-        panel.Children.Add(StudioText("Solaris stage","StudioTitleStyle"));
-        panel.Children.Add(_lopPath);
-        panel.Children.Add(Button("Inspect Solaris stage", () => InspectStageAsync(saveReport:false)));
-        panel.Children.Add(Button("Save stage report", () => InspectStageAsync(saveReport:true)));
-        panel.Children.Add(Button("Export DXSharp materials", ExportMaterialsAsync));
-        panel.Children.Add(_pipelineReport);
-        panel.Children.Add(_stagePrims);
+        var panel = new StackPanel { Spacing=8 };
+        var stage = new StackPanel { Spacing=8 };
+        stage.Children.Add(StudioText("Solaris stage","StudioControlTitleStyle"));
+        _lopPath.Header = "Source LOP";
+        _usdPrim.Header = "USD mesh prim";
+        stage.Children.Add(_lopPath);
+        var stageActions = new StackPanel { Orientation=Orientation.Horizontal, Spacing=6 };
+        stageActions.Children.Add(Button("Inspect stage", () => InspectStageAsync(saveReport:false)));
+        stageActions.Children.Add(Button("Save report…", () => InspectStageAsync(saveReport:true)));
+        stageActions.Children.Add(Button("Export DXSharp materials…", ExportMaterialsAsync));
+        stage.Children.Add(new ScrollViewer { Content=stageActions, HorizontalScrollBarVisibility=ScrollBarVisibility.Auto,
+            HorizontalScrollMode=ScrollMode.Auto, VerticalScrollMode=ScrollMode.Disabled });
+        stage.Children.Add(_pipelineReport);
+        stage.Children.Add(_stagePrims);
         _stagePrims.SelectionChanged += (_, _) => {
             if (_stagePrims.SelectedItem is StagePrim { Type:"Mesh" } prim)
                 _usdPrim.Text = prim.Path;
         };
-        panel.Children.Add(_usdPrim);panel.Children.Add(Button("Compile USD mesh",CompileUsdAsync));
-        panel.Children.Add(Button("Load DXAM preview",LoadCompiledAsync));
-        panel.Children.Add(StudioText("Material preview","StudioTitleStyle"));
-        panel.Children.Add(_materials);
-        panel.Children.Add(_textureSrgb);panel.Children.Add(_flipV);panel.Children.Add(_useVertexColor);
+        stage.Children.Add(_usdPrim);stage.Children.Add(Button("Compile USD mesh…",CompileUsdAsync));
+        panel.Children.Add(StudioPanel(stage));
+        var material = new StackPanel { Spacing=8 };
+        material.Children.Add(_materials);
+        material.Children.Add(_textureSrgb);material.Children.Add(_flipV);material.Children.Add(_useVertexColor);
         _useVertexColor.Checked+=(_,_)=>Draw();_useVertexColor.Unchecked+=(_,_)=>Draw();
         _flipV.Checked+=(_,_)=>Draw();_flipV.Unchecked+=(_,_)=>Draw();
-        panel.Children.Add(Button("Preview selected material",PreviewMaterialAsync));
-        panel.Children.Add(Button("Load base-color texture",LoadTextureAsync));
-        panel.Children.Add(Button("Clear material / texture",()=>{_texturePreview=null;_materialTint=Vector3.One;_materialEmission=Vector3.Zero;_useVertexColor.IsChecked=true;_roughness.Value=.5;_metallic.Value=0;Draw();return Task.CompletedTask;}));
-        panel.Children.Add(StudioText("Compositing","StudioTitleStyle"));
-        panel.Children.Add(_copPath);panel.Children.Add(_copOutput);panel.Children.Add(Button("Export COP RGBA32F",ExportCopAsync));
+        material.Children.Add(Button("Preview selected material",PreviewMaterialAsync));
+        material.Children.Add(Button("Load base-color texture…",LoadTextureAsync));
+        material.Children.Add(Button("Clear material / texture",()=>{_texturePreview=null;_materialTint=Vector3.One;_materialEmission=Vector3.Zero;_useVertexColor.IsChecked=true;_roughness.Value=.5;_metallic.Value=0;Draw();return Task.CompletedTask;}));
+        foreach (var slider in new[] { _exposure, _roughness, _metallic }) material.Children.Add(slider);
+        panel.Children.Add(new Expander { Header="Material preview", Content=material, HorizontalAlignment=HorizontalAlignment.Stretch });
+        var cop = new StackPanel { Spacing=8 };
+        _copPath.Header = "Copernicus node";
+        cop.Children.Add(_copPath);cop.Children.Add(_copOutput);cop.Children.Add(Button("Export COP RGBA32F…",ExportCopAsync));
+        panel.Children.Add(new Expander { Header="Compositing", Content=cop, HorizontalAlignment=HorizontalAlignment.Stretch });
         return panel;
     }
     private async Task<string?> SaveAssetAsync(string description,string extension,string name) {
@@ -117,8 +127,24 @@ internal sealed partial class StudioWindow {
     private async Task LoadCompiledAsync() {
         string? path=await OpenAssetAsync(".dxam");
         if(path==null)return;
-        var mesh=await Task.Run(()=>MeshBlob.Read(path),_lifetime.Token);
+        var result = await Task.Run(() => {
+            MeshBlob.TryRead(path, out var mesh, out var error);
+            return (Mesh: mesh, Error: error);
+        }, _lifetime.Token);
+        if (result.Mesh is not CompiledMesh mesh) {
+            _pipelineReport.Text = _status.Text = $"{Path.GetFileName(path)} · {result.Error}";
+            return;
+        }
+        if (_pending.Count != 0) {
+            _pipelineReport.Text = _status.Text = "Sync or discard parameter edits before switching to an offline mesh.";
+            return;
+        }
         _live.IsOn=false;_previewPath=null;_nodeId=-1;_pending.Clear();_parameters.Children.Clear();DetachView();
+        _nodes.SelectedNode = null;
+        UpdateContext();
+        _networkToggle.IsChecked = false;
+        _panX = _panY = 0;
+        _zoom.Value = 1;
         _points=mesh.Vertices.Select(v=>v.Position).ToArray();
         _normals=mesh.Vertices.Select(v=>v.Normal).ToArray();_uvs=mesh.Vertices.Select(v=>v.UV).ToArray();
         _colors=mesh.Vertices.Select(v=>new Vector3(v.Color.X,v.Color.Y,v.Color.Z)).ToArray();
@@ -129,6 +155,7 @@ internal sealed partial class StudioWindow {
         }
         _edges=edges.ToArray();_compiledPreview=mesh;_compiledPoints=_points;
         _shading.SelectedIndex=1;_backend.SelectedIndex=0;
+        _workspaceState.SelectedPage = 0;
         _pipelineReport.Text=_status.Text=$"Offline DXAM preview: {mesh.Vertices.Length:N0} vertices; reselect a SOP to return to live data.";Draw();
     }
     private async Task<TexturePayload> ReadTextureAsync(string path,bool srgb) {

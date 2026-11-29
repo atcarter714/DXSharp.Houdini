@@ -12,6 +12,8 @@ public sealed partial class NodeNetworkView : UserControl {
 
     public NodeNetworkView() => InitializeComponent();
 
+    internal void SetContextPicker(ComboBox picker) => NetworkToolbar.Children.Insert(0, picker);
+
     private void OnParentClicked(object sender, RoutedEventArgs args) => ParentInvoked?.Invoke();
 
     internal void Show(string network, bool canNavigateUp, IReadOnlyList<Node> nodes, string? selected) {
