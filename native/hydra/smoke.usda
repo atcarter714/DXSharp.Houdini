@@ -1,0 +1,69 @@
+#usda 1.0
+(
+    renderSettingsPrimPath = "/Render/Settings"
+    startTimeCode = 1
+    endTimeCode = 4
+)
+
+def Camera "Camera"
+{
+    double3 xformOp:translate.timeSamples = {
+        1: (0, 0, 0),
+        3: (0, 0, 0),
+        4: (0.35, 0, 0),
+    }
+    uniform token[] xformOpOrder = ["xformOp:translate"]
+}
+
+def Mesh "Triangle"
+{
+    uniform token subdivisionScheme = "none"
+    int[] faceVertexCounts = [3]
+    int[] faceVertexIndices = [0, 1, 2]
+    point3f[] points = [(-0.25, 0.05, -4), (0.25, 0.05, -4), (0, 0.5, -4)]
+    color3f[] primvars:displayColor = [(0.35, 0, 0), (1, 0, 0)] (
+        interpolation = "faceVarying"
+    )
+    int[] primvars:displayColor:indices = [0, 1, 0]
+    normal3f[] normals.timeSamples = {
+        1: [(0, 0, 1)],
+        3: [(0, 0, -1)],
+    }
+    normal3f[] normals (
+        interpolation = "uniform"
+    )
+    token visibility.timeSamples = {
+        1: "invisible",
+        2: "inherited",
+    }
+    double3 xformOp:translate.timeSamples = {
+        1: (0, 0, 0),
+        2: (0, 0, 0),
+        3: (0.5, 0, 0),
+    }
+    uniform token[] xformOpOrder = ["xformOp:translate"]
+}
+
+def Scope "Render"
+{
+    def RenderSettings "Settings"
+    {
+        rel camera = </Camera>
+        rel products = </Render/Product>
+        uniform int2 resolution = (61, 47)
+    }
+    def RenderProduct "Product"
+    {
+        rel orderedVars = </Render/Color>
+        token productName = "dxsharp-smoke.png"
+    }
+    def RenderVar "Color"
+    {
+        uniform token dataType = "color4f"
+        token driver:parameters:aov:husk:format = "color4h"
+        bool driver:parameters:aov:husk:multiSampled = true
+        uniform string driver:parameters:aov:husk:name = "C"
+        uniform string sourceName = "C.*[LO]"
+        uniform token sourceType = "lpe"
+    }
+}

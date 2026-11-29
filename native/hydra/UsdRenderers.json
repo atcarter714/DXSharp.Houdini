@@ -1,0 +1,11 @@
+{
+  "DXSharpRendererPlugin": {
+    "valid": true,
+    "menulabel": "DXSharp (Preview)",
+    "menupriority": 10,
+    "aovsupport": true,
+    "needsdepth": true,
+    "depthstyle": "opengl",
+    "allowbackgroundupdate": false
+  }
+}
