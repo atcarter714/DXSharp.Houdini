@@ -1,5 +1,6 @@
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Shapes;
 using Microsoft.UI;
@@ -50,7 +51,7 @@ internal sealed partial class StudioWindow : Window {
     private bool DrawGpu(Matrix4x4 rotation) {
         // The CPU reference retains original polygon edges and Houdini's camera
         // projection until the native wire/clip-space implementation is qualified.
-        if(_backend.SelectedIndex!=0||_shading.SelectedIndex!=1||_syncedView.HasValue||_triangles.Length==0||!StartGpu())return false;
+        if(_backend.SelectedIndex!=0||_shading.SelectedIndex!=1||_syncedView.HasValue||_workspaceState.ShowGroundGrid||_triangles.Length==0||!StartGpu())return false;
         var gpu=_gpu!;
         if(!ReferenceEquals(_compiledPoints,_points)) {
             var attrs=new List<FloatAttribute>();
@@ -80,10 +81,20 @@ internal sealed partial class StudioWindow : Window {
         finally {_closeAllowed=true;Close();}
     }
     private readonly Image _preview = new() { Stretch = Stretch.Fill, IsHitTestVisible = false };
-    private readonly RadioButtons _shading = new() { MaxColumns=3 };
+    private readonly ComboBox _shading = new() { MinWidth = 116 };
     private readonly CheckBox _legacy = new() { Content="Include hidden / deprecated" };
     private readonly TextBlock _catalogCount = new() { FontSize=12, Foreground=Brush(141,177,193) };
-    private readonly TextBlock _context = new() { Text="SOP · /obj", TextWrapping=TextWrapping.Wrap };
+    private readonly ComboBox _contextPicker = new() { HorizontalAlignment=HorizontalAlignment.Stretch };
+    private readonly TextBlock _context = new() { Text="/obj", TextWrapping=TextWrapping.Wrap };
+    private readonly TextBlock _selectionTitle = new() { Text="Node inspector" };
+    private readonly TextBlock _selectionPath = new();
+    private readonly StackPanel _inputLinks = new() { Spacing=4 };
+    private readonly StackPanel _attributeRows = new() { Spacing=8 };
+    private readonly TextBlock _attributeStatus = new() { Text="Select a SOP to inspect its attributes." };
+    private readonly TextBlock _viewportHint = new() { Text="Select a SOP to preview its geometry.", HorizontalAlignment=HorizontalAlignment.Center, VerticalAlignment=VerticalAlignment.Center, IsHitTestVisible=false };
+    private static readonly (string Label, string Root)[] Contexts = [
+        ("Objects & Geometry", "/obj"), ("Solaris", "/stage"), ("Compositing", "/img"),
+        ("Materials", "/mat"), ("Output", "/out")];
     private readonly TextBlock _project = new() { FontFamily=new FontFamily("Consolas"), TextWrapping=TextWrapping.Wrap };
     private readonly CheckBox _autoApply = new() { Content="Auto-apply edits" };
     private readonly Dictionary<(string Path,string Name),object> _pending = [];
@@ -91,8 +102,11 @@ internal sealed partial class StudioWindow : Window {
     private Vector3[] _colors=[];
     private long _nodeId=-1;
     private string? _scene;
-    private double _inspectorWidth=420;
-    private readonly ColumnDefinition _inspectorColumn=new() { Width=new GridLength(420), MinWidth=300 };
+    private readonly StudioWorkspaceViewModel _workspaceState = new();
+    private readonly HoudiniLauncher _launcher = new();
+    private readonly ColumnDefinition _inspectorColumn=new() { Width=new GridLength(420) };
+    private readonly ColumnDefinition _explorerColumn = new() { Width = new GridLength(248) };
+    private DateTime _lastLauncherRefresh;
     private readonly SemaphoreSlim _operationGate=new(1,1);
     private bool _started;
     private readonly Dictionary<string,TreeViewNode> _treeNodes=new(StringComparer.Ordinal);
@@ -103,7 +117,6 @@ internal sealed partial class StudioWindow : Window {
     private readonly ComboBox _operators = new() { PlaceholderText = "Select SOP operator", MaxWidth = 245 };
     private readonly TextBox _operatorFilter = new() { PlaceholderText = "Search operator types..." };
     private readonly ComboBox _tools = new() { PlaceholderText = "SideFX HDA tools", MaxWidth = 245 };
-    private readonly TextBlock _attributeText = new() { TextWrapping = TextWrapping.Wrap, FontFamily = new FontFamily("Consolas"), FontSize = 12 };
     private readonly List<OperatorEntry> _operatorList = [];
     private int[] _triangles = [];
     private Matrix4x4? _syncedRotation;
@@ -114,7 +127,7 @@ internal sealed partial class StudioWindow : Window {
     private readonly TextBlock _renderTime = new() { FontSize = 12, Foreground = Brush(141,177,193), VerticalAlignment = VerticalAlignment.Center };
     private readonly ComboBox _quality = new() { ItemsSource = new[] { "Fast", "Balanced", "Detailed" }, SelectedIndex = 1 };
     private static string SettingsFile => System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "DXSharp", "HoudiniStudio", "settings.json");
-    private sealed record Preferences(int Shading, int Quality, bool Live, double InspectorWidth=420, bool AutoApply=false, bool FollowView=false, int Backend=0, int GpuMode=0, double Exposure=0, double Roughness=.5, double Metallic=0);
+    private sealed record Preferences(int Shading, int Quality, bool Live, double InspectorWidth=420, bool AutoApply=false, bool FollowView=false, int Backend=0, int GpuMode=0, double Exposure=0, double Roughness=.5, double Metallic=0, double ExplorerWidth=248, bool ShowGroundGrid=false);
     private void LoadPreferences() {
         try {
             if (!File.Exists(SettingsFile)) return;
@@ -126,13 +139,15 @@ internal sealed partial class StudioWindow : Window {
             _exposure.Value=Math.Clamp(p.Exposure,-4,4);_roughness.Value=Math.Clamp(p.Roughness,.045,1);_metallic.Value=Math.Clamp(p.Metallic,0,1);
             _live.IsOn=p.Live;
             _autoApply.IsChecked=p.AutoApply; _followView.IsChecked=p.FollowView;
-            _inspectorWidth=Math.Clamp(p.InspectorWidth,300,720); _inspectorColumn.Width=new GridLength(_inspectorWidth);
+            _workspaceState.InspectorWidth=Math.Clamp(p.InspectorWidth,180,720);
+            _workspaceState.ExplorerWidth=Math.Clamp(p.ExplorerWidth,170,600);
+            _workspaceState.ShowGroundGrid=p.ShowGroundGrid;
         } catch (IOException) { } catch (UnauthorizedAccessException) { } catch (JsonException) { }
     }
     private void SavePreferences() {
         try {
             Directory.CreateDirectory(System.IO.Path.GetDirectoryName(SettingsFile)!);
-            File.WriteAllText(SettingsFile,JsonSerializer.Serialize(new Preferences(_shading.SelectedIndex,_quality.SelectedIndex,_live.IsOn,_inspectorWidth,_autoApply.IsChecked==true,_followView.IsChecked==true,_backend.SelectedIndex,_gpuMode.SelectedIndex,_exposure.Value,_roughness.Value,_metallic.Value)));
+            File.WriteAllText(SettingsFile,JsonSerializer.Serialize(new Preferences(_shading.SelectedIndex,_quality.SelectedIndex,_live.IsOn,_workspaceState.InspectorWidth,_autoApply.IsChecked==true,_followView.IsChecked==true,_backend.SelectedIndex,_gpuMode.SelectedIndex,_exposure.Value,_roughness.Value,_metallic.Value,_workspaceState.ExplorerWidth,_workspaceState.ShowGroundGrid)));
         } catch (IOException) { } catch (UnauthorizedAccessException) { }
     }
     private sealed record OperatorEntry(string Name, string Label, int Inputs, bool Hidden, bool Deprecated) {
@@ -142,9 +157,14 @@ internal sealed partial class StudioWindow : Window {
         public override string ToString() => Name;
     }
     private static SolidColorBrush Brush(byte r, byte g, byte b) => new(ColorHelper.FromArgb(255,r,g,b));
-    private readonly TextBox _filter = new() { PlaceholderText = "Filter SOP paths..." };
+    private static T StudioResource<T>(string key) => (T)Application.Current.Resources[key];
+    private static TextBlock StudioText(string text, string style="StudioCaptionStyle") =>
+        new() { Text=text, Style=StudioResource<Style>(style) };
+    private static Border StudioPanel(UIElement child) =>
+        new() { Child=child, Style=StudioResource<Style>("StudioPanelStyle") };
+    private readonly TextBox _filter = new() { PlaceholderText = "Find a node" };
     private readonly TextBox _file = new() { PlaceholderText = "Absolute .bgeo or .bgeo.sc path", MinWidth = 280 };
-    private readonly ToggleSwitch _live = new() { Header = "Live update", IsOn = true };
+    private readonly ToggleSwitch _live = new() { OnContent="Live cooks", OffContent="Paused", IsOn = true, MinWidth=0 };
     private readonly DispatcherTimer _timer = new() { Interval = TimeSpan.FromMilliseconds(400) };
     private string[] _allNodes = [];
     private int _revision = -1;
@@ -167,13 +187,97 @@ internal sealed partial class StudioWindow : Window {
     private Vector3[] _points = [];
     private (int A, int B)[] _edges = [];
     private string? Selected => _nodes.SelectedNode?.Content is SceneEntry { IsSop:true } n?n.Path:null;
-    private string? Network => _nodes.SelectedNode?.Content is SceneEntry n ? n.IsSop?n.Path[..n.Path.LastIndexOf('/')]:n.Path : null;
+    private string? SelectedStage => _nodes.SelectedNode?.Content is SceneEntry node &&
+        node.Path.StartsWith("/stage/", StringComparison.Ordinal) &&
+        (node.Category == "Lop" || node.Inputs is { Length: > 0 }) ? node.Path : null;
+    private string? Network => _nodes.SelectedNode?.Content is SceneEntry n
+        ? (n.IsSop || n.ChildCategory.Length == 0) && n.Path.LastIndexOf('/') > 0 ? n.Path[..n.Path.LastIndexOf('/')] : n.Path
+        : null;
+    private string ContextRoot => Contexts[Math.Max(0, _contextPicker.SelectedIndex)].Root;
     private void UpdateContext() {
-        string network=Network??"/obj";
+        string network=Network??ContextRoot;
         string category=_sceneEntries.TryGetValue(network,out var entry)?entry.ChildCategory:"";
         _context.Text=(string.IsNullOrEmpty(category)?"Network":category)+" · "+network;
-        if(_nodes.SelectedNode?.Content is SceneEntry { Inputs: { Length: >0 } inputs })
-            _context.Text+="\nInputs: "+string.Join(", ",inputs.Select(x=>x.Split('/').Last()));
+        var selected = _nodes.SelectedNode?.Content as SceneEntry;
+        _selectionTitle.Text = selected?.ToString() ?? "Node inspector";
+        _selectionPath.Text = selected?.Path ?? "Select a node to see its network and inputs.";
+        _inputLinks.Children.Clear();
+        if (selected is { Inputs.Length: > 0 }) {
+            _inputLinks.Children.Add(StudioText("Upstream inputs"));
+            foreach (string input in selected.Inputs)
+                _inputLinks.Children.Add(Button(input, () => NavigateToAsync(input)));
+        }
+        if (selected is { Category: "Lop" }) {
+            _inputLinks.Children.Add(Button("Inspect Solaris stage", async () => {
+                _lopPath.Text = selected.Path;
+                _workspace.SelectedIndex = 1;
+                await InspectStageAsync(saveReport:false);
+            }));
+        } else if (selected is { Category: "Cop" }) {
+            _inputLinks.Children.Add(Button("Use in COP export", () => {
+                _copPath.Text = selected.Path;
+                _workspace.SelectedIndex = 1;
+                return Task.CompletedTask;
+            }));
+        }
+    }
+    private readonly TabView _workspace = new() { IsAddTabButtonVisible=false, TabWidthMode=TabViewWidthMode.SizeToContent };
+    private async Task NavigateToAsync(string path) {
+        int context = Array.FindIndex(Contexts, item => path == item.Root || path.StartsWith(item.Root + "/", StringComparison.Ordinal));
+        if (context < 0 || !_sceneEntries.ContainsKey(path))
+            throw new InvalidOperationException($"The explorer could not find {path}. Refresh nodes and try again.");
+        _contextPicker.SelectedIndex = context;
+        _filter.Text = "";
+        SelectPath(path);
+        await InspectSelectionAsync();
+    }
+    private async Task FindHoudiniSelectionAsync() {
+        var selection = await Request(new { action="project" });
+        string? path = selection.GetProperty("selected").EnumerateArray()
+            .Select(node => node.GetString())
+            .FirstOrDefault(node => node != null && _sceneEntries.ContainsKey(node));
+        if (path is null)
+            throw new InvalidOperationException("Select a node in a supported Houdini context, then try again.");
+        _workspace.SelectedIndex = 0;
+        await NavigateToAsync(path);
+    }
+
+    private async Task InspectSelectionAsync() {
+        _attributeRows.Children.Clear();
+        _attributeStatus.Foreground = StudioResource<Brush>("StudioMutedBrush");
+        _attributeStatus.Text = Selected is null ? "Geometry attributes are available on SOP nodes." : "Read the cooked attributes on this SOP.";
+        _viewportHint.Visibility = Selected is null ? Visibility.Visible : Visibility.Collapsed;
+        UpdateContext();
+        if (Selected != null) {
+            await InspectAsync();
+        } else {
+            ClearPreview();
+            _parameters.Children.Clear();
+            _parameters.Children.Add(StudioText("The parameter editor is available on SOP nodes."));
+            if (SelectedStage is not null) await ReadStagePreviewAsync();
+        }
+    }
+
+    private void ClearPreview() {
+        _points=[]; _edges=[]; _triangles=[]; _colors=[]; _normals=[]; _uvs=[];
+        Draw();
+    }
+
+    private async Task ReadStagePreviewAsync() {
+        if (SelectedStage is not string path) return;
+        _status.Text = $"Reading composed stage at {path}…";
+        var data = await Request(new { action="preview_stage", path });
+        if (SelectedStage != path) return;
+        _points = data.GetProperty("positions").EnumerateArray()
+            .Select(p => new Vector3(p[0].GetSingle(), p[1].GetSingle(), p[2].GetSingle())).ToArray();
+        _edges = data.GetProperty("edges").EnumerateArray().Select(e => (e[0].GetInt32(), e[1].GetInt32())).ToArray();
+        _triangles = data.GetProperty("triangles").EnumerateArray().Select(i => i.GetInt32()).ToArray();
+        _lopPath.Text = data.GetProperty("source").GetString();
+        DetachView();
+        _panX = _panY = 0;
+        _zoom.Value = 1;
+        _status.Text = $"{path} · {data.GetProperty("meshes").GetInt32():N0} mesh prims · {_triangles.Length/3:N0} preview triangles";
+        Draw();
     }
     private void SelectPath(string? path) {
         if(path!=null && _treeNodes.TryGetValue(path,out var node)) {
@@ -184,21 +288,25 @@ internal sealed partial class StudioWindow : Window {
     }
 
     public StudioWindow() {
-        Title = "DXSharp Houdini Studio | Live SOP Explorer";
-        var root = new Grid { Padding = new Thickness(12), RowSpacing = 10, ColumnSpacing = 10, Background = Brush(15,22,32), RequestedTheme = ElementTheme.Dark };
-        root.RowDefinitions.Add(new() { Height = GridLength.Auto });
+        Title = "DXSharp Houdini Studio";
+        var root = new Grid { Padding = new Thickness(12), RowSpacing = 0, ColumnSpacing = 8 };
         root.RowDefinitions.Add(new() { Height = new GridLength(1, GridUnitType.Star) });
-        root.RowDefinitions.Add(new() { Height = GridLength.Auto });
-        root.ColumnDefinitions.Add(new() { Width = new GridLength(285) });
+        root.ColumnDefinitions.Add(_explorerColumn);
+        root.ColumnDefinitions.Add(new() { Width = new GridLength(8) });
         root.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
         root.ColumnDefinitions.Add(new() { Width = new GridLength(8) });
         root.ColumnDefinitions.Add(_inspectorColumn);
-        _shading.Items.Add(Mode("Wireframe","\uE80A"));
-        _shading.Items.Add(Mode("Shaded","\uE91F"));
-        _shading.Items.Add(Mode("Shaded + edges","\uE81E"));
+        _shading.ItemsSource = new[] { "Wireframe", "Shaded", "Shaded + edges" };
         _shading.SelectedIndex=1;
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(_shading,"Viewport shading");
         var header = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-        header.Children.Add(new TextBlock { Text = "DXSHARP / HOUDINI", FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, Foreground = Brush(105,207,219), VerticalAlignment = VerticalAlignment.Center, FontSize = 16 });
+        var brand = StudioText("DXSharp Studio", "StudioTitleStyle");
+        brand.Foreground = StudioResource<Brush>("StudioAccentBrush");
+        brand.VerticalAlignment = VerticalAlignment.Center;
+        header.Children.Add(brand);
+        _launcher.ViewModel.PickSceneAsync = () => OpenAssetAsync(".hip", ".hiplc", ".hipnc");
+        _launcher.ViewModel.ReportError = message => _status.Text = message;
+        header.Children.Add(_launcher);
         header.Children.Add(_sessions);
         header.Children.Add(Button("Discover", DiscoverAsync));
         var settingsPanel=new StackPanel { Spacing=10, Width=330 };
@@ -214,26 +322,33 @@ internal sealed partial class StudioWindow : Window {
         }
         _backend.SelectionChanged+=(_,_)=>Draw();_gpuMode.SelectionChanged+=(_,_)=>Draw();
         _quality.SelectionChanged+=(_,_)=>Draw();
-        var settingsButton=new Button { Content = "⚙ Settings", Background=Brush(38,64,80) };
-        header.Children.Add(settingsButton);
         _sessions.SelectionChanged += (_, _) => {
             if (_sessions.SelectedItem is SessionEntry session) _directory.Text = session.Directory;
         };
         header.Children.Add(Button("Connect", ConnectAsync));
         header.Children.Add(Button("Refresh nodes", RefreshAsync));
-        Grid.SetColumnSpan(header, 4);
-        var headerScroll=new ScrollViewer { Content=header, HorizontalScrollMode=ScrollMode.Auto, HorizontalScrollBarVisibility=ScrollBarVisibility.Auto, VerticalScrollMode=ScrollMode.Disabled };
-        Grid.SetColumnSpan(headerScroll,4); root.Children.Add(headerScroll);
-        _controls.Children.Add(new TextBlock { Text = "SCENE EXPLORER", FontSize = 17 });
+        header.Children.Add(Button("Find Houdini selection", FindHoudiniSelectionAsync));
+        var headerScroll=new ScrollViewer { Content=header, Padding=new Thickness(12,8,12,4), HorizontalScrollMode=ScrollMode.Auto, HorizontalScrollBarVisibility=ScrollBarVisibility.Auto, VerticalScrollMode=ScrollMode.Disabled };
+        _controls.Children.Add(StudioText("Scene explorer","StudioTitleStyle"));
+        _contextPicker.ItemsSource = Contexts.Select(item => item.Label).ToArray();
+        _contextPicker.SelectedIndex = 0;
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(_contextPicker,"Houdini context");
+        _controls.Children.Add(_contextPicker);
+        _context.Style=StudioResource<Style>("StudioPathStyle");
         _controls.Children.Add(_context);
         _controls.Children.Add(_filter);
-        _filter.TextChanged += (_, _) => FilterNodes();
+        _filter.TextChanged += async (_, _) => {
+            var previous = _nodes.SelectedNode;
+            FilterNodes();
+            if (previous != null && _nodes.SelectedNode == null)
+                await InspectSelectionAsync();
+        };
         var create = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4 };
         foreach (string kind in new[] {"box", "sphere", "torus"})
             create.Children.Add(Button(kind, () => CreateAsync(kind)));
-        _controls.Children.Add(create);
         var library = new StackPanel { Spacing = 8, Padding = new Thickness(4) };
-        library.Children.Add(new TextBlock { Text = "OPERATOR LIBRARY", Foreground = Brush(104,196,207), FontSize = 12 });
+        library.Children.Add(StudioText("SOP operator library","StudioTitleStyle"));
+        library.Children.Add(create);
         library.Children.Add(_operatorFilter);
         _operatorFilter.TextChanged += (_, _) => FilterOperators();
         library.Children.Add(_legacy);
@@ -253,40 +368,53 @@ internal sealed partial class StudioWindow : Window {
         var leftTabs = new Pivot();
         leftTabs.Items.Add(new PivotItem { Header="Scene", Content=left });
         leftTabs.Items.Add(new PivotItem { Header="Library", Content=new ScrollViewer { Content=library } });
-        var leftPanel = new Border { Background = Brush(25,35,47), CornerRadius = new CornerRadius(8), Child = leftTabs, Padding = new Thickness(6) };
-        Grid.SetRow(leftPanel, 1); root.Children.Add(leftPanel);
+        var leftPanel = StudioPanel(leftTabs);
+        root.Children.Add(leftPanel);
         var center = new Grid { RowSpacing = 8, VerticalAlignment=VerticalAlignment.Stretch };
         center.RowDefinitions.Add(new() { Height = GridLength.Auto });
         center.RowDefinitions.Add(new() { Height = new GridLength(1, GridUnitType.Star) });
         center.RowDefinitions.Add(new() { Height = GridLength.Auto });
         _viewport.Children.Add(_preview);
         _viewport.Children.Add(_nativeView);
+        _viewportHint.Style=StudioResource<Style>("StudioCaptionStyle");
         _viewport.HorizontalAlignment=HorizontalAlignment.Stretch;
         _viewport.VerticalAlignment=VerticalAlignment.Stretch;
-        Grid.SetRow(_viewport,1); center.Children.Add(_viewport);
+        var viewportHost = new Grid();
+        viewportHost.Children.Add(_viewport);
+        viewportHost.Children.Add(_viewportHint);
+        Grid.SetRow(viewportHost,1); center.Children.Add(viewportHost);
         var camera = new StackPanel { Spacing = 4 };
         var tools = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
         tools.Children.Add(_shading);
         _shading.SelectionChanged += (_, _) => Draw();
         tools.Children.Add(Button("◎ Frame", () => { DetachView(); _panX = _panY = 0; _zoom.Value = 1; Draw(); return Task.CompletedTask; }));
-        tools.Children.Add(Button("↻ Cook", RecookAsync));
+        tools.Children.Add(Button("Refresh preview", () => SelectedStage is null ? RecookAsync() : ReadStagePreviewAsync()));
         tools.Children.Add(Button("⇄ Match view", MatchViewAsync));
+        var gridToggle = new ToggleButton { Content = "Ground grid" };
+        gridToggle.SetBinding(ToggleButton.IsCheckedProperty, new Microsoft.UI.Xaml.Data.Binding {
+            Source = _workspaceState,
+            Path = new PropertyPath(nameof(StudioWorkspaceViewModel.ShowGroundGrid)),
+            Mode = Microsoft.UI.Xaml.Data.BindingMode.TwoWay
+        });
+        _workspaceState.PropertyChanged += (_, args) => {
+            if (args.PropertyName == nameof(StudioWorkspaceViewModel.ShowGroundGrid)) Draw();
+        };
+        ToolTipService.SetToolTip(gridToggle, "Show the world XZ grid in the CPU preview.");
+        tools.Children.Add(gridToggle);
         center.Children.Add(new ScrollViewer { Content=tools, HorizontalScrollMode=ScrollMode.Auto, HorizontalScrollBarVisibility=ScrollBarVisibility.Auto, VerticalScrollMode=ScrollMode.Disabled });
         var sync = new StackPanel { Orientation=Orientation.Horizontal, Spacing=10 };
         sync.Children.Add(_live); sync.Children.Add(_followView); sync.Children.Add(_renderTime); sync.Children.Add(_viewStatus);
         camera.Children.Add(new ScrollViewer { Content=sync, HorizontalScrollMode=ScrollMode.Auto, HorizontalScrollBarVisibility=ScrollBarVisibility.Auto, VerticalScrollMode=ScrollMode.Disabled });
-        camera.Children.Add(new TextBlock { Text = "Left drag: orbit  |  Middle/right: pan  |  Wheel: zoom  |  Ctrl+wheel: inspector" });
+        ToolTipService.SetToolTip(_viewport,"Left drag to orbit. Middle or right drag to pan. Scroll to zoom.");
         var io = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
         io.Children.Add(_file);
         io.Children.Add(Button("… Browse", BrowseAsync));
         io.Children.Add(Button("Import BGEO", ImportAsync));
         io.Children.Add(Button("Export BGEO", ExportAsync));
         io.Children.Add(Button("Compile DXAM", CompileSopAsync));
-        camera.Children.Add(new ScrollViewer { Content=io, HorizontalScrollMode=ScrollMode.Auto, HorizontalScrollBarVisibility=ScrollBarVisibility.Auto, VerticalScrollMode=ScrollMode.Disabled });
         Grid.SetRow(camera, 2); center.Children.Add(camera);
-        Grid.SetColumn(center, 1); Grid.SetRow(center, 1); root.Children.Add(center);
+        Grid.SetColumn(center, 2); root.Children.Add(center);
         var inspector = new StackPanel { Spacing = 8 };
-        inspector.Children.Add(new TextBlock { Text = "PARAMETERS", FontSize = 17 });
         var parmTools=new StackPanel { Orientation=Orientation.Horizontal, Spacing=6 };
         parmTools.Children.Add(Button("Refresh", InspectAsync));
         parmTools.Children.Add(Button("Sync edits", FlushEditsAsync));
@@ -318,25 +446,42 @@ internal sealed partial class StudioWindow : Window {
         var tabs = new Pivot();
         tabs.Items.Add(new PivotItem { Header = "Parameters", Content = inspectorGrid });
         var attrs = new StackPanel { Spacing = 8, Padding = new Thickness(8) };
-        attrs.Children.Add(Button("↻ Read attributes", ReadAttributesAsync));
-        attrs.Children.Add(_attributeText);
+        attrs.Children.Add(Button("Read attributes", ReadAttributesAsync));
+        _attributeStatus.Style=StudioResource<Style>("StudioCaptionStyle");
+        attrs.Children.Add(_attributeStatus);
+        attrs.Children.Add(_attributeRows);
         tabs.Items.Add(new PivotItem { Header = "Attributes", Content = new ScrollViewer { Content = attrs } });
-        var rightPanel = new Border { Background = Brush(25,35,47), CornerRadius = new CornerRadius(8), Child = tabs, Padding = new Thickness(6) };
-        Grid.SetColumn(rightPanel, 3); Grid.SetRow(rightPanel, 1); root.Children.Add(rightPanel);
-        var splitter=new Border { Background=Brush(56,80,96), CornerRadius=new CornerRadius(3), MinWidth=8 };
-        Grid.SetColumn(splitter,2); Grid.SetRow(splitter,1); root.Children.Add(splitter);
-        double? splitStart=null;
-        double originalWidth=0;
-        splitter.PointerPressed+=(_,e)=>{splitStart=e.GetCurrentPoint(root).Position.X; originalWidth=_inspectorWidth; splitter.CapturePointer(e.Pointer); e.Handled=true;};
-        splitter.PointerMoved+=(_,e)=>{
-            if(splitStart is not double x)return;
-            _inspectorWidth=Math.Clamp(originalWidth+x-e.GetCurrentPoint(root).Position.X,300,Math.Max(300,Math.Min(720,root.ActualWidth-580)));
-            _inspectorColumn.Width=new GridLength(_inspectorWidth);
-        };
-        splitter.PointerReleased+=(_,e)=>{splitStart=null; splitter.ReleasePointerCapture(e.Pointer);};
-        splitter.PointerCaptureLost+=(_,_)=>splitStart=null;
-        ToolTipService.SetToolTip(splitter,"Drag to resize inspector");
+        var right = new Grid { RowSpacing=6 };
+        right.RowDefinitions.Add(new() { Height=GridLength.Auto });
+        right.RowDefinitions.Add(new() { Height=new GridLength(1,GridUnitType.Star) });
+        _selectionTitle.Style=StudioResource<Style>("StudioTitleStyle");
+        _selectionPath.Style=StudioResource<Style>("StudioPathStyle");
+        var summary = new StackPanel { Spacing=4 };
+        summary.Children.Add(_selectionTitle); summary.Children.Add(_selectionPath); summary.Children.Add(_inputLinks);
+        right.Children.Add(new ScrollViewer { Content=summary, MaxHeight=150 });
+        Grid.SetRow(tabs,1); right.Children.Add(tabs);
+        var rightPanel = StudioPanel(right);
+        Grid.SetColumn(rightPanel, 4); root.Children.Add(rightPanel);
+        void ResizePanels() {
+            double available = Math.Max(200, root.ActualWidth - 280);
+            double left = Math.Min(_workspaceState.ExplorerWidth, available * .48);
+            double rightWidth = Math.Min(_workspaceState.InspectorWidth, available - left);
+            _explorerColumn.Width = new GridLength(left);
+            _inspectorColumn.Width = new GridLength(rightWidth);
+        }
+        var explorerSplitter = StudioSplitter.Create("Resize explorer", delta => {
+            _workspaceState.ExplorerWidth = Math.Clamp(_explorerColumn.Width.Value + delta, 170, 600);
+            ResizePanels();
+        });
+        var inspectorSplitter = StudioSplitter.Create("Resize inspector", delta => {
+            _workspaceState.InspectorWidth = Math.Clamp(_inspectorColumn.Width.Value - delta, 180, 720);
+            ResizePanels();
+        });
+        Grid.SetColumn(explorerSplitter, 1); root.Children.Add(explorerSplitter);
+        Grid.SetColumn(inspectorSplitter, 3); root.Children.Add(inspectorSplitter);
         var projectPanel=new StackPanel { Spacing=8, Padding=new Thickness(16) };
+        projectPanel.Children.Add(StudioText("Geometry files","StudioTitleStyle"));
+        projectPanel.Children.Add(new ScrollViewer { Content=io, HorizontalScrollMode=ScrollMode.Auto, HorizontalScrollBarVisibility=ScrollBarVisibility.Auto, VerticalScrollMode=ScrollMode.Disabled });
         projectPanel.Children.Add(Button("Refresh project", ReadProjectAsync));
         projectPanel.Children.Add(BuildPipelinePanel());
         projectPanel.Children.Add(_project);
@@ -346,16 +491,18 @@ internal sealed partial class StudioWindow : Window {
         settingsPanel.Children.Add(new TextBlock { Text=SettingsFile, TextWrapping=TextWrapping.Wrap });
         settingsPanel.Children.Add(new TextBlock { Text="Inspector width, shading, preview quality, live edit and camera follow preferences persist on close.", TextWrapping=TextWrapping.Wrap });
         var settingsTab=new TabViewItem { Header="Settings", IsClosable=false, Content=new ScrollViewer { Content=settingsPanel } };
-        Grid.SetRow(_status, 2); Grid.SetColumnSpan(_status, 4); root.Children.Add(_status);
         // Keep the tab strip in an Auto row and the active workspace in a
         // finite Star row. TabView's content presenter must not measure our
         // entire editor at its minimum desired height.
-        var shell=new Grid { Background=Brush(15,22,32), RequestedTheme=ElementTheme.Dark,
+        var shell=new Grid { Background=StudioResource<Brush>("StudioCanvasBrush"), RequestedTheme=ElementTheme.Dark,
             HorizontalAlignment=HorizontalAlignment.Stretch, VerticalAlignment=VerticalAlignment.Stretch };
         shell.RowDefinitions.Add(new() { Height=GridLength.Auto });
+        shell.RowDefinitions.Add(new() { Height=GridLength.Auto });
         shell.RowDefinitions.Add(new() { Height=new GridLength(1,GridUnitType.Star) });
-        var workspace=new TabView { IsAddTabButtonVisible=false, HorizontalAlignment=HorizontalAlignment.Stretch };
-        var sceneTab=new TabViewItem { Header="Scene workspace", IsClosable=false };
+        shell.RowDefinitions.Add(new() { Height=GridLength.Auto });
+        shell.Children.Add(headerScroll);
+        var workspace=_workspace;
+        var sceneTab=new TabViewItem { Header="Scene", IsClosable=false };
         var projectPage=(FrameworkElement)projectTab.Content!;
         var settingsPage=(FrameworkElement)settingsTab.Content!;
         projectTab.Content=null;
@@ -363,10 +510,14 @@ internal sealed partial class StudioWindow : Window {
         workspace.TabItems.Add(sceneTab);
         workspace.TabItems.Add(projectTab);
         workspace.TabItems.Add(settingsTab);
-        shell.Children.Add(workspace);
+        Grid.SetRow(workspace,1); shell.Children.Add(workspace);
         var pageHost=new Grid { HorizontalAlignment=HorizontalAlignment.Stretch, VerticalAlignment=VerticalAlignment.Stretch };
-        Grid.SetRow(pageHost,1);
+        Grid.SetRow(pageHost,2);
         shell.Children.Add(pageHost);
+        _status.Style=StudioResource<Style>("StudioCaptionStyle");
+        _status.Margin=new Thickness(12,0,12,8);
+        _status.IsTextSelectionEnabled=true;
+        Grid.SetRow(_status,3); shell.Children.Add(_status);
         FrameworkElement[] pages=[root,projectPage,settingsPage];
         foreach(var page in pages) {
             page.HorizontalAlignment=HorizontalAlignment.Stretch;
@@ -382,8 +533,13 @@ internal sealed partial class StudioWindow : Window {
         workspace.SelectionChanged+=(_,_)=>SelectWorkspace();
         workspace.SelectedIndex=0;
         SelectWorkspace();
-        settingsButton.Click+=(_,_)=>workspace.SelectedItem=settingsTab;
         Content=shell;
+        root.SizeChanged += (_, _) => ResizePanels();
+        _contextPicker.SelectionChanged += async (_, _) => {
+            _nodes.SelectedNode = null;
+            FilterNodes();
+            await InspectSelectionAsync();
+        };
         _viewport.SizeChanged += (_, _) => Draw();
         _yaw.ValueChanged += (_, _) => Draw();
         _pitch.ValueChanged += (_, _) => Draw();
@@ -391,10 +547,7 @@ internal sealed partial class StudioWindow : Window {
         _nodes.ItemInvoked += async (_,e) => {
             if(e.InvokedItem is TreeViewNode n) _nodes.SelectedNode=n;
             else if(e.InvokedItem is SceneEntry entry) SelectPath(entry.Path);
-            _attributeText.Text="";
-            UpdateContext();
-            if(Selected!=null) await RunAsync(InspectAsync);
-            else { _points=[]; _edges=[]; _triangles=[]; _colors=[]; _parameters.Children.Clear(); Draw(); }
+            await RunAsync(InspectSelectionAsync);
         };
         _viewport.PointerPressed += (_, e) => {
             var p = e.GetCurrentPoint(_viewport);
@@ -427,6 +580,12 @@ internal sealed partial class StudioWindow : Window {
             e.Handled = true;
         };
         _timer.Tick += async (_, _) => {
+            if (DateTime.UtcNow - _lastLauncherRefresh >= TimeSpan.FromSeconds(2)) {
+                _lastLauncherRefresh = DateTime.UtcNow;
+                bool connected = _bridge?.IsAvailable == true;
+                if (!connected && !_busy) _bridge = null;
+                _launcher.ViewModel.Refresh(connected);
+            }
             if (_bridge != null && !_busy && (_followView.IsChecked==true || (_live.IsOn && Selected!=null) || (_autoApply.IsChecked==true && _pending.Count>0)))
                 await RunAsync(async ()=>{
                     if (_autoApply.IsChecked==true && _pending.Count>0 && DateTime.UtcNow-_lastEdit>TimeSpan.FromMilliseconds(350)) await FlushEditsAsync();
@@ -439,11 +598,13 @@ internal sealed partial class StudioWindow : Window {
         AppWindow.Closing+=(_,args)=>{if(!_closeAllowed){args.Cancel=true;CloseGpuOrderly();}};
         Closed += (_, _) => { SavePreferences(); _timer.Stop(); _lifetime.Cancel(); };
         LoadPreferences();
+        _launcher.ViewModel.Refresh(false);
         root.Loaded += async (_, _) => {
             if(_started)return; _started=true;
             await RunAsync(async()=>{await DiscoverAsync(); if(_sessions.Items.Count==1) await ConnectAsync();});
         };
     }
+
 
     private Button Button(string label, Func<Task> action) {
         string plain=label.TrimStart('＋','↓','↻','…','◎','⇄','✓',' ');
@@ -466,7 +627,7 @@ internal sealed partial class StudioWindow : Window {
         var content=new StackPanel { Orientation=Orientation.Horizontal, Spacing=6 };
         if(glyph.Length>0) content.Children.Add(new FontIcon { Glyph=glyph, FontFamily=new FontFamily("Segoe MDL2 Assets"), FontSize=15 });
         content.Children.Add(new TextBlock { Text=plain, VerticalAlignment=VerticalAlignment.Center });
-        var b = new Button { Content = content, Background = Brush(38,64,80), Foreground = Brush(226,245,249), CornerRadius = new CornerRadius(5), Padding = new Thickness(10,6,10,6) };
+        var b = new Button { Content = content, Style=StudioResource<Style>("StudioActionStyle") };
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(b,plain);
         ToolTipService.SetToolTip(b,plain);
         b.Click += async (_, _) => await RunAsync(action);
@@ -508,6 +669,7 @@ internal sealed partial class StudioWindow : Window {
         var candidate = new BridgeClient(_directory.Text.Trim());
         var result = await candidate.RequestAsync(new { action = "ping" }, _lifetime.Token);
         _bridge = candidate;
+        _launcher.ViewModel.Refresh(true);
         _revision = -1;
         _previewPath = null; _pending.Clear(); _nodeId=-1; _scene=null; _syncedView=null; _syncedRotation=null;
         _status.Text = $"Connected: Houdini {result.GetProperty("version").GetString()} | {result.GetProperty("scene").GetString()}";
@@ -531,13 +693,15 @@ internal sealed partial class StudioWindow : Window {
         string? selected = _nodes.SelectedNode?.Content is SceneEntry entry?entry.Path:null;
         var expanded=_treeNodes.Where(x=>x.Value.IsExpanded).Select(x=>x.Key).ToHashSet(StringComparer.Ordinal);
         _nodes.RootNodes.Clear(); _treeNodes.Clear();
-        foreach(string path in _allNodes.Where(x=>x.Contains(_filter.Text,StringComparison.OrdinalIgnoreCase))) {
+        string root = ContextRoot;
+        foreach(string path in _allNodes.Where(x => (x == root || x.StartsWith(root + "/", StringComparison.Ordinal)) &&
+            x.Contains(_filter.Text.Trim(),StringComparison.OrdinalIgnoreCase))) {
             TreeViewNode? parent=null;
             string prefix="";
             foreach(string part in path.Split('/',StringSplitOptions.RemoveEmptyEntries)) {
                 prefix+="/"+part;
                 if(!_treeNodes.TryGetValue(prefix,out var node)) {
-                    node=new TreeViewNode { Content=_sceneEntries.GetValueOrDefault(prefix)??new SceneEntry(prefix,false), IsExpanded=prefix=="/obj"||expanded.Contains(prefix) };
+                    node=new TreeViewNode { Content=_sceneEntries.GetValueOrDefault(prefix)??new SceneEntry(prefix,false), IsExpanded=prefix==root||expanded.Contains(prefix)||!string.IsNullOrWhiteSpace(_filter.Text) };
                     _treeNodes.Add(prefix,node);
                     if(parent==null) _nodes.RootNodes.Add(node); else parent.Children.Add(node);
                 }
@@ -545,6 +709,7 @@ internal sealed partial class StudioWindow : Window {
             }
         }
         SelectPath(selected);
+        UpdateContext();
     }
     private async Task CheckRevisionAsync() {
         string path = Selected!;
@@ -711,15 +876,6 @@ internal sealed partial class StudioWindow : Window {
         }
         _parameters.Children.Add(new Border { Background=Brush(31,46,59), CornerRadius=new CornerRadius(6), Padding=new Thickness(8), Child=group });
     }
-    private static RadioButton Mode(string label,string glyph) {
-        var panel=new StackPanel { Orientation=Orientation.Horizontal, Spacing=5 };
-        panel.Children.Add(new FontIcon { Glyph=glyph, FontFamily=new FontFamily("Segoe MDL2 Assets"), FontSize=15 });
-        panel.Children.Add(new TextBlock { Text=label });
-        var mode=new RadioButton { Content=panel };
-        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(mode,label);
-        ToolTipService.SetToolTip(mode,label);
-        return mode;
-    }
     private async Task FlushEditsAsync() {
         if(_pending.Count==0) { _status.Text="No pending parameter edits."; return; }
         foreach(var pair in _pending.ToArray()) {
@@ -770,9 +926,39 @@ internal sealed partial class StudioWindow : Window {
         _status.Text="Installed: "+string.Join(", ",result.EnumerateArray().Select(x=>x.GetString()));
     }
     private async Task ReadAttributesAsync() {
-        string path=Selected??throw new InvalidOperationException("Select a SOP first.");
-        var data=await Request(new { action="attributes",path });
-        _attributeText.Text=string.Join("\n\n",data.EnumerateArray().Select(x=>$"{x.GetProperty("owner").GetString()} / {x.GetProperty("name").GetString()} [{x.GetProperty("type").GetString()} × {x.GetProperty("size").GetInt32()}]\n"+string.Join("\n",x.GetProperty("values").EnumerateArray().Select(v=>v.GetString()))));
+        if (Selected is not string path) {
+            _attributeStatus.Text = "Select a SOP to read its geometry attributes.";
+            return;
+        }
+        _attributeRows.Children.Clear();
+        _attributeStatus.Foreground = StudioResource<Brush>("StudioMutedBrush");
+        _attributeStatus.Text = "Reading cooked geometry…";
+        try {
+            var data = await Request(new { action="attributes",path });
+            if (Selected != path) return;
+            var groups = data.EnumerateArray().GroupBy(attribute => attribute.GetProperty("owner").GetString());
+            foreach (var group in groups) {
+                _attributeRows.Children.Add(StudioText(group.Key ?? "Attributes", "StudioTitleStyle"));
+                foreach (var attribute in group) {
+                    var samples = string.Join("\n", attribute.GetProperty("values").EnumerateArray().Select(value => value.GetString()));
+                    var row = new Expander {
+                        Header = $"{attribute.GetProperty("name").GetString()}   ·   {attribute.GetProperty("type").GetString()} × {attribute.GetProperty("size").GetInt32()}",
+                        Content = StudioText(samples.Length > 0 ? samples : "No values in the sample.", "StudioPathStyle"),
+                        HorizontalAlignment = HorizontalAlignment.Stretch,
+                        HorizontalContentAlignment = HorizontalAlignment.Stretch
+                    };
+                    _attributeRows.Children.Add(row);
+                }
+            }
+            _attributeStatus.Text = data.GetArrayLength() == 0
+                ? "This SOP has no geometry attributes."
+                : $"{data.GetArrayLength()} attributes · up to 8 sample values each";
+        } catch (Exception error) {
+            if (Selected == path && !_closing) {
+                _attributeStatus.Foreground = StudioResource<Brush>("StudioErrorBrush");
+                _attributeStatus.Text = $"Could not read attributes. {error.Message}";
+            }
+        }
     }
     private void DetachView() { _followView.IsChecked=false; _syncedView=null; _syncedRotation=null; _viewStatus.Text="Local camera"; }
     private static Matrix4x4 ReadMatrix(JsonElement data) {
@@ -799,6 +985,10 @@ internal sealed partial class StudioWindow : Window {
         DispatcherQueue.TryEnqueue(()=>{
             _drawPending=false;
             if(_viewport.ActualWidth<=0||_viewport.ActualHeight<=0)return;
+            _viewportHint.Visibility = _points.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
+            _viewportHint.Text = _bridge is null ? "Connect to Houdini to browse the scene."
+                : SelectedStage is not null ? "This LOP has no visible polygon meshes to preview."
+                : Selected is null ? "Select a SOP to preview its geometry." : "The selected SOP has no preview geometry.";
             int limit=_drag!=null?640:_quality.SelectedIndex switch { 0=>640, 2=>1280, _=>960 };
             double factor=Math.Min(1,Math.Min(limit/_viewport.ActualWidth,limit*.75/_viewport.ActualHeight));
             var watch=System.Diagnostics.Stopwatch.StartNew();
@@ -807,8 +997,8 @@ internal sealed partial class StudioWindow : Window {
             try {if(DrawGpu(rotation))return;} catch(Exception error){_gpuFailed=true;_backend.SelectedIndex=1;_status.Text="Preview fallback: "+error.Message;}
             _nativeView.IsSuspended=true;_nativeView.Visibility=Visibility.Collapsed;_preview.Visibility=Visibility.Visible;
             _preview.Width=_viewport.ActualWidth; _preview.Height=_viewport.ActualHeight;
-            _preview.Source=_raster.Render((int)(_viewport.ActualWidth*factor),(int)(_viewport.ActualHeight*factor),_points,_edges,_triangles,_colors,rotation,_zoom.Value,_panX*factor,_panY*factor,Math.Max(0,_shading.SelectedIndex),_syncedView);
-            _renderTime.Text=$"{watch.Elapsed.TotalMilliseconds:F0} ms · CPU"+(_backend.SelectedIndex==0?" fallback":"");
+            _preview.Source=_raster.Render((int)(_viewport.ActualWidth*factor),(int)(_viewport.ActualHeight*factor),_points,_edges,_triangles,_colors,rotation,_zoom.Value,_panX*factor,_panY*factor,Math.Max(0,_shading.SelectedIndex),_syncedView,_workspaceState.ShowGroundGrid);
+            _renderTime.Text=_points.Length == 0 ? "" : $"{watch.Elapsed.TotalMilliseconds:F0} ms · CPU"+(_workspaceState.ShowGroundGrid?" · Ground grid":_backend.SelectedIndex==0?" fallback":"");
         });
     }
 }

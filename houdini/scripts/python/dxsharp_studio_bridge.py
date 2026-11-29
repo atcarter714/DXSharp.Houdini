@@ -1,5 +1,6 @@
 """Run explicitly inside Houdini's Python Shell. Local, opt-in file IPC."""
 import json, os, pathlib, tempfile, uuid, math, shutil, atexit, hou
+from itertools import islice
 
 # Scene extraction is read-only. The strict compile path never fans concave
 # polygons or silently drops unsupported primitives.
@@ -50,6 +51,53 @@ def _usd_stage(path):
     if not isinstance(node, hou.LopNode):
         raise ValueError("Enter a cooked Solaris LOP path, e.g. /stage/OUT")
     return node.stage()
+
+def _preview_stage(path):
+    from pxr import Gf, Usd, UsdGeom
+    node = hou.node(path)
+    if node is not None and not isinstance(node, hou.LopNode):
+        node = next((item for item in node.inputs() if isinstance(item, hou.LopNode)), None)
+    if node is None:
+        raise ValueError("Select a Solaris LOP or a render node with an upstream LOP.")
+    stage = node.stage()
+    time = Usd.TimeCode(hou.frame())
+    cache = UsdGeom.XformCache(time)
+    z_up = UsdGeom.GetStageUpAxis(stage) == UsdGeom.Tokens.z
+    positions, triangles, edges = [], [], set()
+    mesh_count = 0
+    for prim in stage.Traverse():
+        mesh = UsdGeom.Mesh(prim)
+        if not mesh or mesh.ComputeVisibility(time) == UsdGeom.Tokens.invisible:
+            continue
+        points = mesh.GetPointsAttr().Get(time)
+        counts = mesh.GetFaceVertexCountsAttr().Get(time)
+        indices = mesh.GetFaceVertexIndicesAttr().Get(time)
+        if not points or not counts or not indices:
+            continue
+        if len(positions) + len(points) > 100000 or len(triangles) + 3 * len(indices) > 600000:
+            raise ValueError("The composed stage exceeds the interactive preview limit.")
+        if sum(counts) != len(indices) or any(i < 0 or i >= len(points) for i in indices):
+            raise ValueError(f"Invalid topology on {prim.GetPath()}")
+        base = len(positions)
+        matrix = cache.GetLocalToWorldTransform(prim)
+        for point in points:
+            x, y, z = matrix.Transform(Gf.Vec3d(*point))
+            positions.append((x, z, -y) if z_up else (x, y, z))
+        offset = 0
+        left_handed = mesh.GetOrientationAttr().Get(time) == UsdGeom.Tokens.leftHanded
+        holes = set(mesh.GetHoleIndicesAttr().Get(time) or ())
+        for face_index, count in enumerate(counts):
+            face = [base + indices[i] for i in range(offset, offset + count)]
+            offset += count
+            if count < 3 or face_index in holes:
+                continue
+            if left_handed:
+                face.reverse()
+            edges.update(tuple(sorted((a, b))) for a, b in zip(face, face[1:] + face[:1]))
+            for i in range(1, count - 1):
+                triangles.extend((face[0], face[i], face[i + 1]))
+        mesh_count += 1
+    return dict(source=node.path(), positions=positions, triangles=triangles, edges=sorted(edges), meshes=mesh_count)
 
 def _usd_value(value):
     from pxr import Sdf
@@ -166,8 +214,8 @@ def _compile_usd_mesh(path,prim_path):
         raise ValueError("Interactive compiler limit exceeded")
     if mesh.GetSubdivisionSchemeAttr().Get(time)!="none":
         raise ValueError("Bake subdivision surfaces to polygon meshes before compiling")
-    if mesh.GetOrientationAttr().Get(time)=="leftHanded":
-        raise ValueError("Convert leftHanded USD winding upstream for this prototype")
+    left_handed = mesh.GetOrientationAttr().Get(time) == UsdGeom.Tokens.leftHanded
+    corner_order = [i + j for i in range(0, len(corners), 3) for j in (0, 2, 1)] if left_handed else None
     domains={"constant":"Detail","uniform":"Primitive","vertex":"Point","varying":"Point","faceVarying":"Vertex"}
     attrs=[]
     pv=UsdGeom.PrimvarsAPI(prim)
@@ -182,6 +230,8 @@ def _compile_usd_mesh(path,prim_path):
         else:
             continue
         if values is not None and len(values):
+            if corner_order is not None and interpolation == "faceVarying" and len(values) == len(corners):
+                values = [values[i] for i in corner_order]
             attrs.append(dict(name=name,domain=domains[interpolation],components=len(values[0]),
                 values=[float(x) for row in values for x in row]))
     binding=UsdShade.MaterialBindingAPI(prim)
@@ -194,7 +244,8 @@ def _compile_usd_mesh(path,prim_path):
                 raise ValueError("Invalid material subset face")
             materials[f]=str(submat.GetPath()) if submat else ""
     m=UsdGeom.XformCache(time).GetLocalToWorldTransform(prim)
-    return dict(path=prim_path,positions=[list(x) for x in points],corners=list(corners),faces=list(faces),
+    return dict(path=prim_path,positions=[list(x) for x in points],
+        corners=[corners[i] for i in corner_order] if corner_order is not None else list(corners),faces=list(faces),
         attributes=attrs,materials=materials,localToWorld=[float(m[i][j]) for i in range(4) for j in range(4)],
         upAxis=str(UsdGeom.GetStageUpAxis(stage)),metersPerUnit=UsdGeom.GetStageMetersPerUnit(stage))
 
@@ -288,6 +339,8 @@ class StudioBridge:
             return _compile_sop(hou.node(request["path"]))
         if action == "inspect_stage":
             return _inspect_stage(request["path"])
+        if action == "preview_stage":
+            return _preview_stage(request["path"])
         if action == "compile_usd_mesh":
             return _compile_usd_mesh(request["path"],request["prim"])
         if action == "export_cop":
@@ -305,9 +358,10 @@ class StudioBridge:
                     "environment": {name: hou.getenv(name, "") for name in names},
                     "bridge": str(self.directory)}
         if action == "scene_graph":
-            root = hou.node("/obj")
             result = []
-            for n in (root,) + root.allSubChildren(recurse_in_locked_nodes=False):
+            roots = (hou.node(path) for path in ("/obj", "/stage", "/img", "/mat", "/out"))
+            for n in (node for root in roots if root is not None
+                      for node in (root,) + root.allSubChildren(recurse_in_locked_nodes=False)):
                 if not isinstance(n, hou.OpNode):
                     continue
                 category = n.type().category()
@@ -463,20 +517,24 @@ class StudioBridge:
             return str(target)
         if action == "attributes":
             geo = node.geometry()
+            if geo is None:
+                raise ValueError("The selected SOP has no cooked geometry.")
             result = []
+            primitives = tuple(islice(geo.iterPrims(), 8))
+            vertices = (vertex for prim in primitives for vertex in islice(prim.vertices(), 8))
             for owner, attrs, elements in (
-                ("Point", geo.pointAttribs(), geo.points()),
-                ("Vertex", geo.vertexAttribs(), tuple(v for p in geo.prims()[:8] for v in p.vertices()[:8])),
-                ("Primitive", geo.primAttribs(), geo.prims()),
+                ("Point", geo.pointAttribs(), geo.iterPoints()),
+                ("Vertex", geo.vertexAttribs(), vertices),
+                ("Primitive", geo.primAttribs(), primitives),
                 ("Detail", geo.globalAttribs(), (geo,))):
+                samples = tuple(islice(elements, 8))
                 for a in attrs:
                     values = []
-                    if elements is not None:
-                        for element in elements[:8]:
-                            try:
-                                values.append(str(element.attribValue(a)))
-                            except Exception:
-                                values.append("Unavailable")
+                    for element in samples:
+                        try:
+                            values.append(str(element.attribValue(a)))
+                        except hou.Error:
+                            values.append("Unavailable")
                     result.append({"owner": owner, "name": a.name(), "type": str(a.dataType()),
                         "size": a.size(), "values": values})
             return result
@@ -625,7 +683,8 @@ class StudioBridge:
                     "revision": node.cookCount()}
         raise ValueError("Unknown action")
 
-if hasattr(hou.session, "dxsharp_studio_bridge"):
-    hou.session.dxsharp_studio_bridge.stop()
-hou.session.dxsharp_studio_bridge = StudioBridge()
-hou.session.dxsharp_studio_bridge.start()
+if hou.isUIAvailable():
+    if hasattr(hou.session, "dxsharp_studio_bridge"):
+        hou.session.dxsharp_studio_bridge.stop()
+    hou.session.dxsharp_studio_bridge = StudioBridge()
+    hou.session.dxsharp_studio_bridge.start()

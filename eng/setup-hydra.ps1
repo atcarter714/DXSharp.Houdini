@@ -74,7 +74,7 @@ try {
 
     $smokePath = Join-Path $nativeDirectory 'hydra-test/dxsharp-smoke.png'
     if (Test-Path -LiteralPath $smokePath) { Remove-Item -LiteralPath $smokePath }
-    & (Join-Path $root 'bin/husk.exe') --renderer DXSharpRendererPlugin -o $smokePath (Join-Path $repo 'native/hydra/smoke.usda')
+    & (Join-Path $root 'bin/husk.exe') --renderer DXSharpRendererPlugin -f 1 -n 1 -o $smokePath (Join-Path $repo 'native/hydra/smoke.usda')
     if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $smokePath -PathType Leaf)) {
         throw 'husk failed to render the DXSharp smoke scene.'
     }
@@ -96,6 +96,41 @@ try {
         $image.Dispose()
     }
     Write-Host "PASS: DXSharp rendered a 61 x 47 green frame through husk ($smokePath)."
+
+    $meshPattern = Join-Path $nativeDirectory 'hydra-test/dxsharp-mesh.$F.png'
+    $meshPaths = @(2..4 | ForEach-Object { $meshPattern.Replace('$F', "$_") })
+    foreach ($meshPath in $meshPaths) {
+        if (Test-Path -LiteralPath $meshPath) { Remove-Item -LiteralPath $meshPath }
+    }
+    & (Join-Path $root 'bin/husk.exe') --renderer DXSharpRendererPlugin -f 2 -n 3 -o $meshPattern (Join-Path $repo 'native/hydra/smoke.usda')
+    if ($LASTEXITCODE -ne 0) { throw 'husk failed to render the DXSharp mesh sequence.' }
+    $centers = foreach ($meshPath in $meshPaths) {
+        $image = [Drawing.Bitmap]::new($meshPath)
+        try {
+            $background = $image.GetPixel(0, 0).ToArgb()
+            $count = $sumX = $sumY = 0
+            for ($y = 0; $y -lt $image.Height; $y++) {
+                for ($x = 0; $x -lt $image.Width; $x++) {
+                    if ($image.GetPixel($x, $y).ToArgb() -ne $background) {
+                        $count++
+                        $sumX += $x
+                        $sumY += $y
+                    }
+                }
+            }
+            if ($count -lt 10 -or ($sumY / $count) -ge ($image.Height / 2)) {
+                throw "Expected an upright triangle above the image center in $meshPath."
+            }
+            $sumX / $count
+        }
+        finally {
+            $image.Dispose()
+        }
+    }
+    if ($centers[1] -le $centers[0] + 2 -or $centers[2] -ge $centers[1] - 2) {
+        throw "The triangle did not follow the expected mesh and camera movements ($centers)."
+    }
+    Write-Host 'PASS: DXSharp mesh and camera changes moved the rendered triangle.'
 }
 finally {
     $env:HOUDINI_USER_PREF_DIR = $oldPreferences

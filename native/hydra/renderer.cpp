@@ -2,6 +2,9 @@
 
 #include <pxr/base/gf/half.h>
 #include <pxr/imaging/hd/camera.h>
+#include <pxr/imaging/hd/instancer.h>
+#include <pxr/imaging/hd/mesh.h>
+#include <pxr/imaging/hd/meshUtil.h>
 #include <pxr/imaging/hd/renderBuffer.h>
 #include <pxr/imaging/hd/renderIndex.h>
 #include <pxr/imaging/hd/renderPass.h>
@@ -9,9 +12,11 @@
 #include <pxr/imaging/hd/rendererPlugin.h>
 #include <pxr/imaging/hd/rendererPluginRegistry.h>
 #include <pxr/imaging/hd/resourceRegistry.h>
+#include <pxr/imaging/hd/sceneDelegate.h>
 #include <pxr/imaging/hd/tokens.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <filesystem>
@@ -20,6 +25,9 @@
 
 PXR_NAMESPACE_OPEN_SCOPE
 namespace {
+using Vertex = std::array<float, 6>;
+using Vertices = std::vector<Vertex>;
+
 bool IsColorAov(const TfToken& name) {
     // husk uses the product channel name for its AOV binding.
     static const TfToken beauty("C");
@@ -29,6 +37,7 @@ bool IsColorAov(const TfToken& name) {
 class AovLibrary {
 public:
     using Readback = int (*)(uint32_t, uint32_t, uint8_t*, size_t, int);
+    using Draw = int (*)(uint32_t, uint32_t, uint8_t*, size_t, int, const Vertex*, int);
 
     AovLibrary() {
         HMODULE ownModule = nullptr;
@@ -52,11 +61,13 @@ public:
             const auto abi = reinterpret_cast<int (*)()>(GetProcAddress(library, "dxsharp_probe_abi"));
             if (abi && abi() == 1) {
                 readback = reinterpret_cast<Readback>(GetProcAddress(library, "dxsharp_probe_rgba"));
+                draw = reinterpret_cast<Draw>(GetProcAddress(library, "dxsharp_render_triangles"));
             }
         }
     }
 
     Readback readback = nullptr;
+    Draw draw = nullptr;
 };
 
 const AovLibrary& GetAovLibrary() {
@@ -64,12 +75,80 @@ const AovLibrary& GetAovLibrary() {
     return library;
 }
 
+class PreviewMesh final : public HdMesh {
+public:
+    explicit PreviewMesh(const SdfPath& id) : HdMesh(id) {}
+
+    HdDirtyBits GetInitialDirtyBitsMask() const override { return HdChangeTracker::AllDirty; }
+
+    void Sync(HdSceneDelegate* scene, HdRenderParam*, HdDirtyBits* dirtyBits,
+              const TfToken&) override {
+        const auto bits = *dirtyBits;
+        _UpdateVisibility(scene, dirtyBits);
+        _UpdateInstancer(scene, dirtyBits);
+        if (bits & HdChangeTracker::DirtyPoints) {
+            const auto points = GetPoints(scene);
+            _points = points.IsHolding<VtVec3fArray>() ? points.UncheckedGet<VtVec3fArray>() : VtVec3fArray();
+        }
+        if (bits & HdChangeTracker::DirtyTopology) {
+            const auto topology = GetMeshTopology(scene);
+            VtIntArray primitiveParameters;
+            HdMeshUtil(&topology, GetId()).ComputeTriangleIndices(&_triangles, &primitiveParameters);
+        }
+        if (bits & HdChangeTracker::DirtyTransform) {
+            _transform = scene->GetTransform(GetId());
+        }
+        *dirtyBits = HdChangeTracker::Clean;
+    }
+
+    void AppendVertices(const GfMatrix4d& view, const GfMatrix4d& projection, Vertices& out) const {
+        if (!IsVisible() || !GetInstancerId().IsEmpty()) {
+            return;
+        }
+        const auto modelView = _transform * view;
+        const GfVec3d light = GfVec3d(-0.35, 0.55, 1.0).GetNormalized();
+        for (const auto& triangle : _triangles) {
+            if (std::any_of(triangle.data(), triangle.data() + 3, [&](int index) {
+                    return index < 0 || static_cast<size_t>(index) >= _points.size();
+                })) {
+                continue;
+            }
+            const auto a = modelView.Transform(GfVec3d(_points[triangle[0]]));
+            const auto b = modelView.Transform(GfVec3d(_points[triangle[1]]));
+            const auto c = modelView.Transform(GfVec3d(_points[triangle[2]]));
+            auto normal = GfCross(b - a, c - a).GetNormalized();
+            // Orient the flat normal toward the camera for a two-sided preview.
+            if (GfDot(normal, -(a + b + c)) < 0) {
+                normal = -normal;
+            }
+            const auto shade = static_cast<float>(0.24 + 0.76 * std::max(0.0, GfDot(normal, light)));
+            for (const auto& point : {a, b, c}) {
+                const auto clip = GfVec4d(point[0], point[1], point[2], 1.0) * projection;
+                // Hydra uses the OpenGL clip depth range. D3D12 uses zero to W.
+                out.push_back({static_cast<float>(clip[0]), static_cast<float>(clip[1]),
+                               static_cast<float>((clip[2] + clip[3]) * 0.5),
+                               static_cast<float>(clip[3]), shade, 0.0f});
+            }
+        }
+    }
+
+private:
+    HdDirtyBits _PropagateDirtyBits(HdDirtyBits bits) const override { return bits; }
+    void _InitRepr(const TfToken&, HdDirtyBits*) override {}
+
+    GfMatrix4d _transform{1.0};
+    VtVec3fArray _points;
+    VtVec3iArray _triangles;
+};
+
 class RenderBuffer final : public HdRenderBuffer {
 public:
     explicit RenderBuffer(const SdfPath& id) : HdRenderBuffer(id) {}
 
     bool Allocate(const GfVec3i& size, HdFormat format, bool multisampled) override {
-        if (size[0] <= 0 || size[1] <= 0 || size[0] > 2048 || size[1] > 2048 ||
+        // The free camera uses the viewport dimensions, which can exceed UHD width.
+        if (size[0] <= 0 || size[1] <= 0 || size[0] > 8192 || size[1] > 8192 ||
+            static_cast<int64_t>(size[0]) * size[1] > 16 * 1024 * 1024 ||
             size[2] != 1 ||
             (format != HdFormatUNorm8Vec4 && format != HdFormatFloat32Vec4 &&
              format != HdFormatFloat32Vec3 && format != HdFormatFloat32 &&
@@ -100,7 +179,7 @@ public:
     unsigned int GetDepth() const override { return _size[2]; }
     HdFormat GetFormat() const override { return _format; }
     bool IsMultiSampled() const override { return _multisampled; }
-    // A constant clear has identical samples, so the buffer stores the resolved value directly.
+    // The preview stores a single resolved sample per pixel.
     void Resolve() override {}
     bool IsConverged() const override { return _converged; }
 
@@ -124,24 +203,29 @@ public:
         return _maps != 0;
     }
 
-    bool Render(const TfToken& name) {
+    bool Render(const TfToken& name, const std::shared_ptr<const Vertices>& vertices) {
         std::scoped_lock lock(_mutex);
-        if (_converged) {
+        const bool color = IsColorAov(name) && _format != HdFormatFloat32;
+        if (_converged && (!color || _renderedVertices == vertices)) {
             return true;
         }
         if (_maps) {
+            _converged = false;
             return false;
         }
         if (_format == HdFormatInvalid) {
             _converged = true;
             return true;
         }
-        if (IsColorAov(name) && _format != HdFormatFloat32) {
-            const auto readback = GetAovLibrary().readback;
+        if (color) {
+            const auto& library = GetAovLibrary();
             const auto pixels = static_cast<size_t>(GetWidth()) * GetHeight();
             std::vector<uint8_t> rgba(_bytes.empty() ? pixels * 4 : 0);
             auto* output = _bytes.empty() ? rgba.data() : _bytes.data();
-            const int result = readback ? readback(GetWidth(), GetHeight(), output, pixels * 4, 1) : -1;
+            const int result = vertices->empty()
+                ? library.readback(GetWidth(), GetHeight(), output, pixels * 4, 1)
+                : library.draw(GetWidth(), GetHeight(), output, pixels * 4, 1, vertices->data(),
+                               static_cast<int>(vertices->size()));
             if (result != 0) {
                 TF_RUNTIME_ERROR("DXSharp D3D12 AOV readback failed (0x%08x)", static_cast<unsigned int>(result));
             } else if (!rgba.empty()) {
@@ -158,6 +242,7 @@ public:
                     }
                 }
             }
+            _renderedVertices = vertices;
         } else if (name == HdAovTokens->depth || name == HdAovTokens->depthStencil) {
             std::fill(_floats.begin(), _floats.end(), 1.0f);
         }
@@ -174,6 +259,7 @@ private:
         _bytes.clear();
         _halves.clear();
         _floats.clear();
+        _renderedVertices.reset();
         _converged = false;
     }
 
@@ -183,6 +269,7 @@ private:
     std::vector<uint8_t> _bytes;
     std::vector<GfHalf> _halves;
     std::vector<float> _floats;
+    std::shared_ptr<const Vertices> _renderedVertices;
     mutable std::mutex _mutex;
     unsigned int _maps = 0;
     std::atomic<bool> _converged{false};
@@ -194,7 +281,28 @@ public:
     bool IsConverged() const override { return _converged; }
 
 private:
-    void _Execute(const HdRenderPassStateSharedPtr& state, const TfTokenVector&) override {
+    void _Execute(const HdRenderPassStateSharedPtr& state, const TfTokenVector& tags) override {
+        Vertices vertices;
+        const auto view = state->GetWorldToViewMatrix();
+        const auto projection = state->GetProjectionMatrix();
+        const auto& collection = GetRprimCollection();
+        const auto& roots = collection.GetRootPaths();
+        const auto& excludes = collection.GetExcludePaths();
+        for (const auto& id : GetRenderIndex()->GetRprimIds()) {
+            const auto hasPrefix = [&](const SdfPath& path) { return id.HasPrefix(path); };
+            if ((!roots.empty() && std::none_of(roots.begin(), roots.end(), hasPrefix)) ||
+                std::any_of(excludes.begin(), excludes.end(), hasPrefix)) {
+                continue;
+            }
+            if (const auto* mesh = dynamic_cast<const PreviewMesh*>(GetRenderIndex()->GetRprim(id))) {
+                if (tags.empty() || std::find(tags.begin(), tags.end(), mesh->GetRenderTag()) != tags.end()) {
+                    mesh->AppendVertices(view, projection, vertices);
+                }
+            }
+        }
+        if (!_vertices || *_vertices != vertices) {
+            _vertices = std::make_shared<const Vertices>(std::move(vertices));
+        }
         bool converged = true;
         for (const auto& binding : state->GetAovBindings()) {
             auto* buffer = binding.renderBuffer;
@@ -203,13 +311,14 @@ private:
                     GetRenderIndex()->GetBprim(HdPrimTypeTokens->renderBuffer, binding.renderBufferId));
             }
             if (auto* target = dynamic_cast<RenderBuffer*>(buffer)) {
-                converged = target->Render(binding.aovName) && converged;
+                converged = target->Render(binding.aovName, _vertices) && converged;
             }
         }
         _converged = converged;
     }
 
     std::atomic<bool> _converged{false};
+    std::shared_ptr<const Vertices> _vertices;
 };
 
 class RenderDelegate final : public HdRenderDelegate {
@@ -217,7 +326,7 @@ public:
     explicit RenderDelegate(const HdRenderSettingsMap& settings) : HdRenderDelegate(settings) {}
 
     const TfTokenVector& GetSupportedRprimTypes() const override {
-        static const TfTokenVector types;
+        static const TfTokenVector types{HdPrimTypeTokens->mesh};
         return types;
     }
     const TfTokenVector& GetSupportedSprimTypes() const override {
@@ -232,10 +341,14 @@ public:
     HdRenderPassSharedPtr CreateRenderPass(HdRenderIndex* index, const HdRprimCollection& collection) override {
         return std::make_shared<RenderPass>(index, collection);
     }
-    HdInstancer* CreateInstancer(HdSceneDelegate*, const SdfPath&) override { return nullptr; }
-    void DestroyInstancer(HdInstancer*) override {}
-    HdRprim* CreateRprim(const TfToken&, const SdfPath&) override { return nullptr; }
-    void DestroyRprim(HdRprim*) override {}
+    HdInstancer* CreateInstancer(HdSceneDelegate* scene, const SdfPath& id) override {
+        return new HdInstancer(scene, id);
+    }
+    void DestroyInstancer(HdInstancer* instancer) override { delete instancer; }
+    HdRprim* CreateRprim(const TfToken& type, const SdfPath& id) override {
+        return type == HdPrimTypeTokens->mesh ? new PreviewMesh(id) : nullptr;
+    }
+    void DestroyRprim(HdRprim* mesh) override { delete mesh; }
     HdSprim* CreateSprim(const TfToken& type, const SdfPath& id) override {
         return type == HdPrimTypeTokens->camera ? new HdCamera(id) : nullptr;
     }
@@ -271,7 +384,9 @@ public:
         }
         return supported;
     }
-    bool IsSupported(bool) const override { return GetAovLibrary().readback != nullptr; }
+    bool IsSupported(bool) const override {
+        return GetAovLibrary().readback && GetAovLibrary().draw;
+    }
     HdRenderDelegate* CreateRenderDelegate() override { return CreateRenderDelegate({}); }
     HdRenderDelegate* CreateRenderDelegate(const HdRenderSettingsMap& settings) override {
         return new RenderDelegate(settings);

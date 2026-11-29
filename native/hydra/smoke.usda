@@ -1,9 +1,37 @@
 #usda 1.0
 (
     renderSettingsPrimPath = "/Render/Settings"
+    startTimeCode = 1
+    endTimeCode = 4
 )
 
-def Camera "Camera" {}
+def Camera "Camera"
+{
+    double3 xformOp:translate.timeSamples = {
+        1: (0, 0, 0),
+        3: (0, 0, 0),
+        4: (0.35, 0, 0),
+    }
+    uniform token[] xformOpOrder = ["xformOp:translate"]
+}
+
+def Mesh "Triangle"
+{
+    uniform token subdivisionScheme = "none"
+    int[] faceVertexCounts = [3]
+    int[] faceVertexIndices = [0, 1, 2]
+    point3f[] points = [(-0.25, 0.05, -4), (0.25, 0.05, -4), (0, 0.5, -4)]
+    token visibility.timeSamples = {
+        1: "invisible",
+        2: "inherited",
+    }
+    double3 xformOp:translate.timeSamples = {
+        1: (0, 0, 0),
+        2: (0, 0, 0),
+        3: (0.5, 0, 0),
+    }
+    uniform token[] xformOpOrder = ["xformOp:translate"]
+}
 
 def Scope "Render"
 {

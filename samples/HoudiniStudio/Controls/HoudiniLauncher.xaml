@@ -1,0 +1,17 @@
+<UserControl
+    x:Class="DXSharp.Houdini.Studio.HoudiniLauncher"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <Button x:Name="LaunchButton" Style="{StaticResource StudioLauncherStyle}"
+            Command="{x:Bind ViewModel.LaunchCommand}"
+            AutomationProperties.Name="Launch Houdini">
+        <ToolTipService.ToolTip>Launch Houdini. Right-click to open a scene with an installed version.</ToolTipService.ToolTip>
+        <StackPanel Orientation="Horizontal" Spacing="9">
+            <Image Source="/Assets/Houdini.png" Width="24" Height="24" />
+            <StackPanel>
+                <TextBlock Text="{x:Bind ViewModel.ProcessStatus, Mode=OneWay}" Style="{StaticResource StudioControlTitleStyle}" />
+                <TextBlock Text="{x:Bind ViewModel.ConnectionStatus, Mode=OneWay}" Style="{StaticResource StudioCaptionStyle}" />
+            </StackPanel>
+        </StackPanel>
+    </Button>
+</UserControl>

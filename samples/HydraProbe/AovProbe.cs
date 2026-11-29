@@ -1,21 +1,78 @@
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Numerics;
 using DXSharp.Graphics;
+using DXSharp.Shaders;
 using Windows.Win32.Graphics.Direct3D12;
 using Windows.Win32.Graphics.Dxgi.Common;
 
 namespace DXSharp.HydraProbe;
 
-// Experimental C ABI. Caller owns output storage; no managed objects or C++
-// USD objects cross this boundary. A synchronous clear/readback proves the
-// minimum color-AOV transport, not Hydra integration or production rendering.
+// The host owns the input triangles and output pixels.
 public static unsafe class AovProbe {
+    [StructLayout(LayoutKind.Sequential)]
+    private readonly record struct Vertex(Vector4 ClipPosition, Vector2 Shade);
+
+    private const string Shader = """
+        struct Vertex {
+            float4 position : SV_Position;
+            float shade : COLOR;
+        };
+        Vertex VS(float4 position : POSITION, float2 shade : COLOR) {
+            Vertex result;
+            result.position = position;
+            result.shade = shade.x;
+            return result;
+        }
+        float4 PS(Vertex input) : SV_Target {
+            return float4(input.shade * float3(0.48, 0.72, 1.0), 1.0);
+        }
+        """;
+
+    private static readonly Lazy<(ShaderBytecode Vertex, ShaderBytecode Pixel)> Shaders =
+        new(() => (Compile("VS", "vs_5_0"), Compile("PS", "ps_5_0")));
+
+    [DllImport("d3dcompiler_47.dll", ExactSpelling = true)]
+    private static extern int D3DCompile(byte* source, nuint length, nint sourceName,
+        nint defines, nint include, [MarshalAs(UnmanagedType.LPStr)] string entry,
+        [MarshalAs(UnmanagedType.LPStr)] string target, uint flags1, uint flags2,
+        nint* code, nint* errors);
+
+    private static ShaderBytecode Compile(string entry, string target) {
+        byte[] source = System.Text.Encoding.ASCII.GetBytes(Shader);
+        nint blob = 0;
+        fixed (byte* code = source) {
+            Marshal.ThrowExceptionForHR(D3DCompile(code, (nuint)source.Length, 0, 0, 0,
+                entry, target, 0, 0, &blob, null));
+        }
+        var methods = *(nint**)blob;
+        try {
+            var data = ((delegate* unmanaged[Stdcall]<nint, byte*>)methods[3])(blob);
+            var size = ((delegate* unmanaged[Stdcall]<nint, nuint>)methods[4])(blob);
+            return ShaderBytecode.CopyFrom(new ReadOnlySpan<byte>(data, checked((int)size)));
+        } finally {
+            _ = ((delegate* unmanaged[Stdcall]<nint, uint>)methods[2])(blob);
+        }
+    }
+
     [UnmanagedCallersOnly(EntryPoint="dxsharp_probe_abi",CallConvs=new[] { typeof(CallConvCdecl) })]
     public static int Abi()=>1;
 
     [UnmanagedCallersOnly(EntryPoint="dxsharp_probe_rgba",CallConvs=new[] { typeof(CallConvCdecl) })]
-    public static int Render(uint width,uint height,byte* output,nuint capacity,int warp) {
-        if(output==null||width==0||height==0||width>2048||height>2048||capacity<(nuint)width*height*4)return -1;
+    public static int Render(uint width,uint height,byte* output,nuint capacity,int warp) =>
+        RenderFrame(width, height, output, capacity, warp, []);
+
+    [UnmanagedCallersOnly(EntryPoint="dxsharp_render_triangles", CallConvs=new[] { typeof(CallConvCdecl) })]
+    public static int RenderTriangles(uint width, uint height, byte* output, nuint capacity,
+        int warp, float* vertices, int vertexCount) {
+        if (vertices == null || vertexCount <= 0 || vertexCount % 3 != 0) return -1;
+        return RenderFrame(width, height, output, capacity, warp, new ReadOnlySpan<Vertex>(vertices, vertexCount));
+    }
+
+    private static int RenderFrame(uint width, uint height, byte* output, nuint capacity, int warp,
+        ReadOnlySpan<Vertex> vertices) {
+        if (output == null || width == 0 || height == 0 || width > 8192 || height > 8192 ||
+            (ulong)width * height > 16 * 1024 * 1024 || capacity < (nuint)width * height * 4) return -1;
         try {
             using var device=GraphicsDevice.Create(new(){UseWarp=warp!=0,UseAgility=false});
             using var nativeDevice=device.QueryNativeInterface<ID3D12Device>();
@@ -32,7 +89,25 @@ public static unsafe class AovProbe {
             using var color=device.CreateCommittedResource(description,memory,ResourceState.RenderTarget);
             using var heap=device.CreateRenderTargetHeap(1);
             var target=device.CreateRenderTargetView(color,heap,0);
-            commands.Clear(target,0,1,0,1);
+            using var depth = vertices.IsEmpty ? null : device.CreateDepthTarget(width, height);
+            using var root = vertices.IsEmpty ? null : device.CreateRootSignature(0);
+            using var pipeline = root is null ? null : device.CreateGraphicsPipeline(root,
+                Shaders.Value.Vertex, Shaders.Value.Pixel,
+                [new("POSITION", VertexFormat.Float4, 0), new("COLOR", VertexFormat.Float2, 16)],
+                depthEnabled: true);
+            var indices = new uint[vertices.Length];
+            for (uint i = 0; i < indices.Length; i++) indices[i] = i;
+            using var mesh = vertices.IsEmpty ? null : device.CreateMesh(commands, vertices, indices);
+            if (depth is null) {
+                commands.Clear(target, 0, 1, 0, 1);
+            } else {
+                commands.Clear(target, 0.04f, 0.06f, 0.09f, 1.0f);
+                commands.ClearDepthStencil(depth, DepthStencilClear.Depth, 1, 0);
+                commands.SetViewport(width, height);
+                commands.SetRenderTarget(target, depth);
+                commands.SetGraphicsPipeline(pipeline!);
+                commands.DrawMesh(mesh!);
+            }
             D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint;
             ulong bytes;
             nativeDevice.Interface.GetCopyableFootprints(&description,0,1,0,&footprint,null,null,&bytes);
@@ -50,8 +125,12 @@ public static unsafe class AovProbe {
             commands.Close();queue.Wait(queue.Submit(commands));
             byte[] pixels=new byte[checked((int)bytes)];readback.Read<byte>(pixels);
             int row=checked((int)width*4);
-            for(uint y=0;y<height;y++)pixels.AsSpan(checked((int)(footprint.Offset+y*(ulong)footprint.Footprint.RowPitch)),row)
-                .CopyTo(new Span<byte>(output+checked((int)y*row),row));
+            for (uint y = 0; y < height; y++) {
+                // Houdini consumes Hydra mesh AOV rows in bottom-up order.
+                uint sourceRow = vertices.IsEmpty ? y : height - 1 - y;
+                int offset = checked((int)(footprint.Offset + sourceRow * (ulong)footprint.Footprint.RowPitch));
+                pixels.AsSpan(offset, row).CopyTo(new Span<byte>(output + checked((int)y * row), row));
+            }
             return 0;
         } catch(Exception error) {return error.HResult<0?error.HResult:-2;}
     }

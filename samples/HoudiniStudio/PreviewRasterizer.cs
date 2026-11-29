@@ -17,7 +17,8 @@ internal sealed class PreviewRasterizer {
     private const int EdgeColor = unchecked((int)0xff69b6d5);
 
     public WriteableBitmap Render(int width, int height, Vector3[] points, (int A,int B)[] edges,
-        int[] triangles, Vector3[] colors, Matrix4x4 rotation, double zoom, double panX, double panY, int mode, SyncedView? view=null) {
+        int[] triangles, Vector3[] colors, Matrix4x4 rotation, double zoom, double panX, double panY,
+        int mode, SyncedView? view=null, bool showGrid=false) {
         width = Math.Clamp(width, 1, 1280);
         height = Math.Clamp(height, 1, 900);
         if (_bitmap is null || width != _width || height != _height) {
@@ -27,28 +28,27 @@ internal sealed class PreviewRasterizer {
         }
         Array.Fill(_pixels, Background);
         Array.Fill(_depth, float.NegativeInfinity);
-        DrawGrid();
+        Vector3 lo = points.Length == 0 ? new(-1) : points[0], hi = points.Length == 0 ? new(1) : points[0];
+        foreach (var point in points) { lo = Vector3.Min(lo, point); hi = Vector3.Max(hi, point); }
+        Vector3 center = (lo + hi) * .5f;
+        float radius = Math.Max((hi - lo).Length() * .5f, 1e-6f);
+        float scale = (float)(Math.Min(width, height) * .45 * zoom / radius);
+        Vector3 Project(Vector3 point) {
+            if (view is SyncedView v) {
+                var camera = Vector4.Transform(new Vector4(point, 1), v.ToCamera);
+                var pixel = Vector4.Transform(camera, v.ToPixels);
+                if (!float.IsFinite(pixel.W) || Math.Abs(pixel.W) < 1e-6f || (v.Perspective && camera.Z >= -1e-5f))
+                    return new(float.NaN);
+                float fit = Math.Min(width / (float)Math.Max(1, v.Width), height / (float)Math.Max(1, v.Height));
+                return new((pixel.X / pixel.W - v.Width * .5f) * fit + width * .5f,
+                    height * .5f - (pixel.Y / pixel.W - v.Height * .5f) * fit, v.Perspective ? -1 / camera.Z : camera.Z);
+            }
+            var p = Vector3.Transform(point - center, rotation) * scale;
+            return new(p.X + width * .5f + (float)panX, height * .5f - p.Y + (float)panY, p.Z);
+        }
         if (points.Length != 0) {
             if (_projected.Length != points.Length) _projected = new Vector3[points.Length];
-            Vector3 lo = points[0], hi = lo;
-            foreach (var p in points) { lo = Vector3.Min(lo,p); hi = Vector3.Max(hi,p); }
-            Vector3 center = (lo+hi)*.5f;
-            float scale = (float)(Math.Min(width,height)*.45*zoom/Math.Max((hi-lo).Length()*.5f,1e-6f));
-            for (int i=0;i<points.Length;i++) {
-                if(view is SyncedView v) {
-                    var camera=Vector4.Transform(new Vector4(points[i],1),v.ToCamera);
-                    var pixel=Vector4.Transform(camera,v.ToPixels);
-                    if(!float.IsFinite(pixel.W)||Math.Abs(pixel.W)<1e-6f||(v.Perspective&&camera.Z>=-1e-5f)) {
-                        _projected[i]=new(float.NaN); continue;
-                    }
-                    float fit=Math.Min(width/(float)Math.Max(1,v.Width),height/(float)Math.Max(1,v.Height));
-                    _projected[i]=new((pixel.X/pixel.W-v.Width*.5f)*fit+width*.5f,
-                        height*.5f-(pixel.Y/pixel.W-v.Height*.5f)*fit,v.Perspective?-1/camera.Z:camera.Z);
-                } else {
-                    var p=Vector3.Transform(points[i]-center,rotation)*scale;
-                    _projected[i]=new(p.X+width*.5f+(float)panX,height*.5f-p.Y+(float)panY,p.Z);
-                }
-            }
+            for (int i=0;i<points.Length;i++) _projected[i] = Project(points[i]);
             if (mode != 0) {
                 for (int i=0;i+2<triangles.Length;i+=3) {
                     var a=_projected[triangles[i]]; var b=_projected[triangles[i+1]]; var c=_projected[triangles[i+2]];
@@ -74,6 +74,7 @@ internal sealed class PreviewRasterizer {
                     if ((uint)x<(uint)width && (uint)y<(uint)height) _pixels[y*width+x]=EdgeColor;
                 }
         }
+        if (showGrid) DrawGrid(Project, center, radius, view);
         using var stream=_bitmap.PixelBuffer.AsStream();
         stream.Position=0;
         stream.Write(MemoryMarshal.AsBytes(_pixels.AsSpan()));
@@ -81,12 +82,28 @@ internal sealed class PreviewRasterizer {
         return _bitmap;
     }
 
-    private void DrawGrid() {
-        const int grid=unchecked((int)0xff192a3a);
-        for(int y=0;y<_height;y+=32)
-            for(int x=0;x<_width;x++) _pixels[y*_width+x]=grid;
-        for(int x=0;x<_width;x+=32)
-            for(int y=0;y<_height;y++) _pixels[y*_width+x]=grid;
+    private void DrawGrid(Func<Vector3,Vector3> project, Vector3 center, float radius, SyncedView? view) {
+        float step = MathF.Pow(10, MathF.Floor(MathF.Log10(radius)));
+        float x = MathF.Round(center.X / step) * step, z = MathF.Round(center.Z / step) * step;
+        const int extent = 20;
+        void GroundLine(Vector3 a, Vector3 b, int color) {
+            if (view is { Perspective: true } camera) {
+                float az = Vector3.Transform(a, camera.ToCamera).Z;
+                float bz = Vector3.Transform(b, camera.ToCamera).Z;
+                const float near = -.001f;
+                if (az > near && bz > near) return;
+                if (az > near) a = Vector3.Lerp(a, b, (near - az) / (bz - az));
+                else if (bz > near) b = Vector3.Lerp(a, b, (near - az) / (bz - az));
+            }
+            Line(project(a), project(b), true, 0, color);
+        }
+        for (int i = -extent; i <= extent; i++) {
+            float px = x + i * step, pz = z + i * step;
+            GroundLine(new(px, 0, z - extent * step), new(px, 0, z + extent * step),
+                MathF.Abs(px) < step * .01f ? unchecked((int)0xff5376ac) : unchecked((int)0xff304352));
+            GroundLine(new(x - extent * step, 0, pz), new(x + extent * step, 0, pz),
+                MathF.Abs(pz) < step * .01f ? unchecked((int)0xffac6459) : unchecked((int)0xff304352));
+        }
     }
     private static float Cross(Vector3 a,Vector3 b,float x,float y) =>
         (b.X-a.X)*(y-a.Y)-(b.Y-a.Y)*(x-a.X);
@@ -111,7 +128,7 @@ internal sealed class PreviewRasterizer {
         }
     }
     private static bool Finite(Vector3 p)=>float.IsFinite(p.X)&&float.IsFinite(p.Y)&&float.IsFinite(p.Z);
-    private void Line(Vector3 a,Vector3 b,bool depthTest,float viewDepthTolerance) {
+    private void Line(Vector3 a,Vector3 b,bool depthTest,float viewDepthTolerance,int color=EdgeColor) {
         if(!Finite(a)||!Finite(b))return;
         // Clip to viewport before stepping to bound work even when highly zoomed.
         float dx=b.X-a.X,dy=b.Y-a.Y,low=0,high=1;
@@ -123,7 +140,7 @@ internal sealed class PreviewRasterizer {
             int x=(int)MathF.Round(p.X),y=(int)MathF.Round(p.Y);
             if((uint)x>=(uint)_width||(uint)y>=(uint)_height) continue;
             int k=y*_width+x;
-            if(!depthTest || p.Z+(viewDepthTolerance)>=_depth[k]) _pixels[k]=EdgeColor;
+            if(!depthTest || p.Z+(viewDepthTolerance)>=_depth[k]) _pixels[k]=color;
         }
     }
     private static bool Clip(float p,float q,ref float low,ref float high) {

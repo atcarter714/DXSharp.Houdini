@@ -3,6 +3,17 @@ namespace DXSharp.Houdini.Studio;
 
 internal sealed class BridgeClient( string directory ) {
     private readonly string _directory = Path.GetFullPath( directory );
+    public bool IsAvailable {
+        get {
+            try {
+                using var manifest = JsonDocument.Parse(File.ReadAllText(Path.Combine(_directory, "session.json")));
+                using var process = System.Diagnostics.Process.GetProcessById(manifest.RootElement.GetProperty("pid").GetInt32());
+                return !process.HasExited;
+            } catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException or JsonException or KeyNotFoundException) {
+                return false;
+            }
+        }
+    }
     public async Task<JsonElement> RequestAsync( object request, CancellationToken token ) {
         if ( !Directory.Exists( _directory ) ) throw new DirectoryNotFoundException( _directory );
         string key = Guid.NewGuid().ToString( "N" );
