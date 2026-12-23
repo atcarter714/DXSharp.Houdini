@@ -41,12 +41,12 @@ public sealed record RuntimeBufferBake(byte[] Bytes, int ElementCount, int Strid
         if (!BitConverter.IsLittleEndian) throw new PlatformNotSupportedException("The runtime buffer stores little-endian floats.");
         if (count < 0 || attributes.Count is < 1 or > 32) throw new InvalidDataException("Invalid attribute buffer shape.");
         var fields = new List<VertexBufferField>();
-        var streams = new List<int[]>();
+        var streams = new List<RuntimeAttribute>(attributes.Count);
         var names = new HashSet<string>(StringComparer.Ordinal);
         int stride = 0;
         foreach (var source in attributes) {
-            if (source.Owner != owner || source.Components is < 1 or > 4 || source.Values.Length != checked(count * source.Components) ||
-                !names.Add(source.Name))
+            if (source.Owner != owner || source.Components is < 1 or > 4 || source.Values is null ||
+                source.Values.Length != checked(count * source.Components) || string.IsNullOrWhiteSpace(source.Name) || !names.Add(source.Name))
                 throw new InvalidDataException($"Invalid {owner} attribute '{source.Name}'.");
             bool integer = source.Values is int[];
             bool canonical = CanonicalAttributes.TryResolve(source.Name, source.Components, out var format, integer);
@@ -55,12 +55,13 @@ public sealed record RuntimeBufferBake(byte[] Bytes, int ElementCount, int Strid
             string dxgi = canonical ? format.DxgiFormat : channels + (integer ? "_SINT" : "_FLOAT");
             fields.Add(new(source.Name, canonical ? format.Semantic : source.Name,
                 canonical ? format.SemanticIndex : 0, components, dxgi, stride));
-            streams.Add(source.Values switch {
-                float[] values when values.All(float.IsFinite) => MemoryMarshal.Cast<float,int>(
-                    (canonical ? CanonicalAttributes.ConvertFloatStream(source.Name, source.Components, values) : values).AsSpan()).ToArray(),
-                int[] values => values,
-                _ => throw new InvalidDataException($"Expected finite float32 or int32 values for '{source.Name}'.")
-            });
+            if (source.Values is float[] floats) {
+                foreach (float value in floats)
+                    if (!float.IsFinite(value)) throw new InvalidDataException($"Non-finite float32 value in '{source.Name}'.");
+            } else if (source.Values is not int[]) {
+                throw new InvalidDataException($"Expected float32 or int32 values for '{source.Name}'.");
+            }
+            streams.Add(source);
             stride += components * sizeof(float);
         }
         var bytes = new byte[checked(count * stride)];
@@ -68,8 +69,20 @@ public sealed record RuntimeBufferBake(byte[] Bytes, int ElementCount, int Strid
         int offset = 0;
         for (int element = 0; element < count; element++) {
             for (int field = 0; field < fields.Count; field++) {
+                var source = streams[field];
                 int components = fields[field].Components;
-                streams[field].AsSpan(element * components, components).CopyTo(output[offset..]);
+                int start = element * source.Components;
+                int copied = Math.Min(source.Components, components);
+                var target = output.Slice(offset, components);
+                if (source.Values is int[] integers) {
+                    integers.AsSpan(start, copied).CopyTo(target);
+                } else {
+                    var floats = (float[])source.Values;
+                    MemoryMarshal.Cast<float, int>(floats.AsSpan(start, copied)).CopyTo(target);
+                    if (components > copied) target[copied..].Clear();
+                    if (source.Name == "Cd" && source.Components == 3 && components == 4)
+                        target[3] = BitConverter.SingleToInt32Bits(1f);
+                }
                 offset += components;
             }
         }

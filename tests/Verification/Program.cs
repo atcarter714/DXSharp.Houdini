@@ -96,6 +96,21 @@ Check(buffer.Stride == 20 && buffer.Fields[1].Offset == 16 &&
       buffer.Fields[1].Format == "R32_SINT",
       "Custom record order and canonical alpha.");
 Check(RuntimeBufferBake.Pack(compiled, ["uv", "P"]).Stride == 20, "Custom DXAM layout.");
+var mixed = RuntimeBufferBake.Pack(AttributeDomain.Vertex, 2, [
+    new("uv", AttributeDomain.Vertex, 3, new float[] {.25f, .5f, 99, .75f, 1, 88}),
+    new("custom", AttributeDomain.Vertex, 2, new int[] {int.MinValue, -1, 17, int.MaxValue}),
+    new("velocity", AttributeDomain.Vertex, 1, new float[] {-0f, 42f})
+]);
+Check(mixed.Stride == 20 && mixed.SourceOwner == AttributeDomain.Vertex &&
+    mixed.Fields[1].Format == "R32G32_SINT" && mixed.Fields[2].Offset == 16 &&
+    BitConverter.ToSingle(mixed.Bytes, 0) == .25f && BitConverter.ToSingle(mixed.Bytes, 20) == .75f &&
+    BitConverter.ToInt32(mixed.Bytes, 8) == int.MinValue && BitConverter.ToInt32(mixed.Bytes, 32) == int.MaxValue &&
+    BitConverter.ToInt32(mixed.Bytes, 16) == BitConverter.SingleToInt32Bits(-0f), "Direct interleave preserves bits, order and UV truncation.");
+Check(RuntimeBufferBake.Pack(AttributeDomain.Point, 0, [new("id", AttributeDomain.Point, 1, Array.Empty<int>())]).Bytes.Length == 0, "Empty streams.");
+Throws<InvalidDataException>(() => RuntimeBufferBake.Pack(AttributeDomain.Point, 1, [new("P", AttributeDomain.Point, 3, new[] {1f, float.NaN, 2f})]));
+Throws<InvalidDataException>(() => RuntimeBufferBake.Pack(AttributeDomain.Point, 1, [new("id", AttributeDomain.Vertex, 1, new[] {1})]));
+Throws<InvalidDataException>(() => RuntimeBufferBake.Pack(AttributeDomain.Point, 1, [new("x", AttributeDomain.Point, 1, new[] {1d})]));
+Throws<InvalidDataException>(() => RuntimeBufferBake.Pack(AttributeDomain.Point, 1, [new("x", AttributeDomain.Point, 1, new[] {1}), new("x", AttributeDomain.Point, 1, new[] {2})]));
 int invoked = 0;
 var runner = new WorkflowRunner([
     new("source", null, typeof(int), (_, _, _) => Task.FromResult<object>(++invoked)),

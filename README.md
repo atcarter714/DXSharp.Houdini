@@ -68,7 +68,7 @@ The preview currently uses a depth-buffered **CPU bitmap rasterizer**, not a nat
 | HDK API | 22000475 |
 | Houdini Engine | 9.0 |
 | HAPI API | 0 |
-| DXSharp.Core | 0.4.0-preview.4 |
+| DXSharp.Core | 0.4.0-preview.5 |
 | .NET / platform | .NET 10 / Windows x64 |
 
 Use the exact matching local Houdini toolkit for native compilation. 22.0.514 is the original compatibility baseline, not a required installation path. The discovery tools select a locally installed version; other builds require their own native qualification. The managed build and deterministic verification can run without Houdini installed.
