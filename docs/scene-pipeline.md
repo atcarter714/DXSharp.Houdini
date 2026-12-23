@@ -134,4 +134,4 @@ References: [DXSharp WinUI hosting](https://github.com/atcarter714/DXSharp/blob/
 
 Material equivalence, GPU wireframe, and whole-stage rendering remain outside this qualification.
 
-The Preview 5 migration uses the CI `preview5-lockfiles` artifact to capture the resolved package graph. Commit the generated lockfiles before merging and switch CI back to a locked restore with no forced reevaluation.
+Preview 5 solution and Hydra probe lockfiles were resolved by Windows CI from the published NuGet packages. CI verifies both projects using locked restore; native Houdini/HDK validation remains separate.
