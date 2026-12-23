@@ -1,6 +1,6 @@
 # Scene pipeline v0.5 — qualification slice
 
-Development branch: `feature/scene-pipeline`. Baseline: DXSharp 0.4.0-preview.4, original Houdini 22.0.514 qualification target, Windows x64, .NET 10. Installed Houdini versions are now discovered dynamically; see [qualification](qualification.md). All changes require a Windows build and interactive Houdini test. No changes to the private Arkaen-Houdini package.
+Development branch: `feature/scene-pipeline`. Baseline: DXSharp 0.4.0-preview.5, original Houdini 22.0.514 qualification target, Windows x64, .NET 10. Installed Houdini versions are now discovered dynamically; see [qualification](qualification.md). All changes require a Windows build and interactive Houdini test. No changes to the private Arkaen-Houdini package.
 
 ## Build and start
 
@@ -39,7 +39,7 @@ Keep each scene's Houdini edition extension. Add curated binaries deliberately a
 
 ## Native viewport
 
-Uses the public DXSharp.Framework.WinUI 0.4.0-preview.4 adapter and frame-owned depth buffer. Mesh and texture uploads share the draw queue. Scene resources remain caller-owned and the host drains before disposal. Settings controls the preferred renderer and CPU resolution. Attribute visualization is under **Viewport options**, and exposure, roughness and metallic are under **Project → Material preview**. Shaded mode uses the native path. The ground grid, wireframe, shaded edges, matched Houdini camera, and point-only geometry use the CPU preview. Interactive preview fans polygons for display. The compiler requires triangles.
+Uses the public DXSharp.Framework.WinUI 0.4.0-preview.5 adapter and frame-owned depth buffer. Mesh and texture uploads share the draw queue. Scene resources remain caller-owned and the host drains before disposal. Settings controls the preferred renderer and CPU resolution. Attribute visualization is under **Viewport options**, and exposure, roughness and metallic are under **Project → Material preview**. Shaded mode uses the native path. The ground grid, wireframe, shaded edges, matched Houdini camera, and point-only geometry use the CPU preview. Interactive preview fans polygons for display. The compiler requires triangles.
 
 The PBR preview uses a single directional light, GGX specular and approximate ambient term, linear shading with SDR output. It is NOT a Karma match. No shadow maps, IBL, OCIO configuration, transmission, normal textures or MSAA yet. Native viewport is orthographic with local auto-framing, not a full camera import. CPU fallback does not sample textures.
 
@@ -133,3 +133,5 @@ References: [DXSharp WinUI hosting](https://github.com/atcarter714/DXSharp/blob/
 - Hydra: collect the ABI report, verify WARP and hardware AOV pixels in isolated hython, and confirm DXSharp appears in husk and the USD Render ROP.
 
 Material equivalence, GPU wireframe, and whole-stage rendering remain outside this qualification.
+
+Preview 5 solution and Hydra probe lockfiles were resolved by Windows CI from the published NuGet packages. CI verifies both projects using locked restore; native Houdini/HDK validation remains separate.

@@ -13,4 +13,10 @@ jobs:
         with:
           dotnet-version: '10.0.x'
       - shell: pwsh
-        run: ./eng/build.ps1
+        run: ./eng/build.ps1 -Locked
+      - name: Build Hydra probe
+        shell: pwsh
+        run: |
+          dotnet restore samples/HydraProbe/HydraProbe.csproj --locked-mode
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet build samples/HydraProbe/HydraProbe.csproj -c Release --no-restore
